@@ -2,6 +2,9 @@
 
 use endgame::board::Board;
 use endgame::movegen::{legal_moves, perft};
+use endgame::search::{Limits, Searcher};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 /// Standard perft positions with known node counts per depth
 /// (https://www.chessprogramming.org/Perft_Results).
@@ -103,4 +106,46 @@ fn hash_and_undo_are_consistent_over_random_games() {
             assert_eq!(board.hash, start_hash);
         }
     }
+}
+
+fn best_move(fen: &str, depth: i32) -> String {
+    let mut board = Board::from_fen(fen).unwrap();
+    let mut searcher = Searcher::new(Arc::new(AtomicBool::new(false)));
+    let result = searcher.search(&mut board, &Limits::fixed_depth(depth), false);
+    result.best.to_uci()
+}
+
+#[test]
+fn finds_back_rank_mate_in_one() {
+    // Ra8# is the only mate.
+    assert_eq!(best_move("6k1/5ppp/8/8/8/8/8/R3K3 w - - 0 1", 3), "a1a8");
+}
+
+#[test]
+fn reports_mate_scores() {
+    // Rook ladder: Rb6-b8# is mate in one, so the score must be MATE - 1 ply.
+    let mut board = Board::from_fen("7k/R7/1R6/8/8/8/8/K7 w - - 0 1").unwrap();
+    let mut searcher = Searcher::new(Arc::new(AtomicBool::new(false)));
+    let result = searcher.search(&mut board, &Limits::fixed_depth(5), false);
+    assert_eq!(result.best.to_uci(), "b6b8");
+    assert_eq!(result.score, 31_000 - 1);
+}
+
+#[test]
+fn takes_a_free_queen() {
+    // Black queen on d5 is hanging to the pawn on e4.
+    assert_eq!(best_move("4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1", 4), "e4d5");
+}
+
+#[test]
+fn avoids_stalemating_when_winning() {
+    // White is up a queen against a cornered king; many queen moves stalemate. The
+    // engine must pick a move that either mates or leaves Black a legal reply.
+    let mv = best_move("k7/8/1K6/8/8/6Q1/8/8 w - - 0 1", 5);
+    let mut board = Board::from_fen("k7/8/1K6/8/8/6Q1/8/8 w - - 0 1").unwrap();
+    let m = legal_moves(&mut board).into_iter().find(|m| m.to_uci() == mv).unwrap();
+    board.make_move(m);
+    // Either checkmate, or black still has a legal move (not stalemate).
+    let black_moves = legal_moves(&mut board).len();
+    assert!(black_moves > 0 || board.in_check(), "engine stalemated the opponent with {mv}");
 }
