@@ -8,6 +8,10 @@ description = "Endgame: a UCI chess engine written from scratch in Rust"
 name = "endgame"
 path = "src/lib.rs"
 
+[[bin]]
+name = "endgame"
+path = "src/main.rs"
+
 [dependencies]
 
 [profile.release]
