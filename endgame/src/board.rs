@@ -2,7 +2,7 @@
 //! incremental Zobrist hashing, and make/undo of moves.
 
 use crate::attacks::*;
-use crate::eval::{scratch_sums, EG_TABLE, MG_TABLE, PHASE_WEIGHT};
+use crate::eval::{scratch_sums, EG_TABLE, MG_TABLE, PHASE_WEIGHT, VALUE};
 use crate::types::*;
 use std::sync::OnceLock;
 
@@ -252,6 +252,81 @@ impl Board {
         s.push_str("  a b c d e f g h\n");
         s.push_str(&format!("FEN: {}\n", self.to_fen()));
         s
+    }
+
+    /// All pieces (of both colours) that attack `sq`, given an occupancy.
+    #[inline]
+    pub fn attackers_to(&self, sq: usize, occ: Bb) -> Bb {
+        let t = tables();
+        let both = |pt: usize| self.bb[WHITE][pt] | self.bb[BLACK][pt];
+        (t.pawn[BLACK][sq] & self.bb[WHITE][PAWN])
+            | (t.pawn[WHITE][sq] & self.bb[BLACK][PAWN])
+            | (t.knight[sq] & both(KNIGHT))
+            | (t.king[sq] & both(KING))
+            | (bishop_attacks(sq, occ) & (both(BISHOP) | both(QUEEN)))
+            | (rook_attacks(sq, occ) & (both(ROOK) | both(QUEEN)))
+    }
+
+    /// Static exchange evaluation: does playing `m` win at least `threshold` centipawns of
+    /// material once all the captures on that square are played out? (Pins are ignored.)
+    pub fn see_ge(&self, m: Move, threshold: i32) -> bool {
+        let flags = m.flags();
+        if m.is_promo() || flags == FLAG_EP || flags == FLAG_KCASTLE || flags == FLAG_QCASTLE {
+            return threshold <= 0;
+        }
+        let (from, to) = (m.from(), m.to());
+        let victim = if self.mailbox[to] == EMPTY { 0 } else { VALUE[(self.mailbox[to] % 6) as usize] };
+        let mut swap = victim - threshold;
+        if swap < 0 {
+            return false;
+        }
+        let mut attacker = (self.mailbox[from] % 6) as usize;
+        swap = VALUE[attacker] - swap;
+        if swap <= 0 {
+            return true;
+        }
+        let mut occ = (self.occ[0] | self.occ[1]) ^ (1u64 << from) ^ (1u64 << to);
+        let mut stm = self.side;
+        let mut attackers = self.attackers_to(to, occ);
+        let both = |pt: usize| self.bb[WHITE][pt] | self.bb[BLACK][pt];
+        let mut res = true;
+        loop {
+            stm ^= 1;
+            attackers &= occ;
+            let mine = attackers & self.occ[stm];
+            if mine == 0 {
+                break;
+            }
+            res = !res;
+            // Least valuable attacker first.
+            let mut found = KING;
+            let mut bb = 0u64;
+            for pt in PAWN..=KING {
+                let c = mine & self.bb[stm][pt];
+                if c != 0 {
+                    found = pt;
+                    bb = c;
+                    break;
+                }
+            }
+            if found == KING {
+                // The king can only capture if the other side has no attackers left.
+                return if attackers & !self.occ[stm] != 0 { !res } else { res };
+            }
+            attacker = found;
+            swap = VALUE[attacker] - swap;
+            if swap < res as i32 {
+                break;
+            }
+            occ ^= bb & bb.wrapping_neg();
+            if matches!(attacker, PAWN | BISHOP | QUEEN) {
+                attackers |= bishop_attacks(to, occ) & (both(BISHOP) | both(QUEEN));
+            }
+            if matches!(attacker, ROOK | QUEEN) {
+                attackers |= rook_attacks(to, occ) & (both(ROOK) | both(QUEEN));
+            }
+        }
+        res
     }
 
     /// Recompute the hash from scratch (used at setup and in tests).

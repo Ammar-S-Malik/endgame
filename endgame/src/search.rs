@@ -213,8 +213,10 @@ impl Searcher {
                     (b.mailbox[m.to()] % 6) as usize
                 };
                 let attacker = (b.mailbox[m.from()] % 6) as usize;
-                // Most valuable victim, least valuable attacker.
-                s += 100_000 + VALUE[victim] * 10 - VALUE[attacker] / 10;
+                // Most valuable victim, least valuable attacker; captures that lose material
+                // on the exchange sink below the quiet moves.
+                let mvv = VALUE[victim] * 10 - VALUE[attacker] / 10;
+                s += if b.see_ge(m, 0) { 100_000 + mvv } else { -200_000 + mvv };
             }
             if m.is_promo() {
                 s += 90_000 + m.promo_piece() as i32 * 1000;
@@ -419,6 +421,9 @@ impl Searcher {
         for i in 0..list.len {
             Self::pick_best(&mut list, i);
             let m = list.moves[i];
+            if m.is_capture() && !m.is_promo() && !b.see_ge(m, 0) {
+                continue;
+            }
             if !b.make_move_legal(m) {
                 continue;
             }
