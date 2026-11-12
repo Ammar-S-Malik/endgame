@@ -323,6 +323,26 @@ impl Searcher {
             }
         }
 
+        // Internal iterative reduction: with no hash move to try first, search shallower;
+        // the result will provide a move to order first next time.
+        if depth >= 4 && tt_move == Move::NONE && !in_check {
+            depth -= 1;
+        }
+
+        let static_eval = if in_check { -INF } else { evaluate(b) };
+
+        // Reverse futility pruning: if the static eval is far above beta at shallow depth,
+        // the position is almost certainly good enough to cut off without searching.
+        let rfp_margin = 80 * depth;
+        if !is_pv
+            && !in_check
+            && depth <= 6
+            && beta.abs() < MATE_BOUND
+            && static_eval - rfp_margin >= beta
+        {
+            return static_eval - rfp_margin;
+        }
+
         // Null-move pruning: if we pass and still beat beta, this node is very likely a cutoff.
         if allow_null
             && !in_check
@@ -330,7 +350,7 @@ impl Searcher {
             && ply > 0
             && beta < MATE_BOUND
             && b.has_non_pawn_material(b.side)
-            && evaluate(b) >= beta
+            && static_eval >= beta
         {
             let r = 2 + (depth >= 6) as i32;
             b.make_null();
