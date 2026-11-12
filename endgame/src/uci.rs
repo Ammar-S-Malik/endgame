@@ -217,6 +217,7 @@ pub fn run() {
                 println!("id name Endgame {}", env!("CARGO_PKG_VERSION"));
                 println!("id author Ammar Malik");
                 println!("option name Hash type spin default 16 min 1 max 1024");
+                println!("option name Improving type check default true");
                 println!("uciok");
             }
             "isready" => println!("readyok"),
@@ -228,6 +229,11 @@ pub fn run() {
                 {
                     if let Some(mb) = lower.get(3).and_then(|v| v.parse::<usize>().ok()) {
                         searcher.set_hash_mb(mb.clamp(1, 1024));
+                    }
+                } else if lower.first().map(String::as_str) == Some("name") {
+                    // Search feature switches (Improving): "name X value true".
+                    if let (Some(n), Some(v)) = (lower.get(1), lower.get(3)) {
+                        searcher.set_flag(n.as_str(), v.as_str() == "true" || v.as_str() == "1");
                     }
                 }
             }

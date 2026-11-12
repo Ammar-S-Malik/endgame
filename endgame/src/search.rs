@@ -16,6 +16,16 @@ pub const MATE: i32 = 31_000;
 pub const MAX_PLY: usize = 128;
 const MATE_BOUND: i32 = MATE - MAX_PLY as i32;
 
+/// Search features that can be switched on and off through UCI check options (all on by
+/// default; each passed SPRT), so any of them can be tested against the baseline with the same
+/// binary: `python tools/sprt.py ENGINE ENGINE --old-opt Improving=false`.
+#[derive(Clone, Copy, Default)]
+pub struct Options {
+    /// Track whether the static eval is rising compared with two plies ago and use that in
+    /// reverse futility pruning, late move pruning and late move reductions.
+    pub improving: bool,
+}
+
 #[derive(Clone, Copy)]
 pub struct Limits {
     pub depth: i32,
@@ -52,6 +62,9 @@ pub struct Searcher {
     history: [[[i32; 64]; 64]; 2],
     pv: [[Move; MAX_PLY]; MAX_PLY],
     pv_len: [usize; MAX_PLY],
+    pub opts: Options,
+    /// Static evaluation at each ply of the current line (-INF when in check).
+    evals: [i32; MAX_PLY],
 }
 
 fn score_str(score: i32) -> String {
@@ -103,6 +116,16 @@ impl Searcher {
         self.tt.resize(mb);
     }
 
+    /// Switch a search feature on or off by its lowercase UCI option name.
+    /// Returns whether the name was recognised.
+    pub fn set_flag(&mut self, name: &str, on: bool) -> bool {
+        match name {
+            "improving" => self.opts.improving = on,
+            _ => return false,
+        }
+        true
+    }
+
     /// Forget everything learned about the previous game.
     pub fn new_game(&mut self) {
         self.tt.clear();
@@ -123,6 +146,8 @@ impl Searcher {
             history: [[[0; 64]; 64]; 2],
             pv: [[Move::NONE; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
+            opts: Options { improving: true },
+            evals: [-INF; MAX_PLY],
         })
     }
 
@@ -133,6 +158,7 @@ impl Searcher {
         self.aborted = false;
         self.tt.new_search();
         self.killers = [[Move::NONE; 2]; MAX_PLY];
+        self.evals = [-INF; MAX_PLY];
         for side in self.history.iter_mut() {
             for from in side.iter_mut() {
                 for h in from.iter_mut() {
@@ -343,10 +369,17 @@ impl Searcher {
         }
 
         let static_eval = if in_check { -INF } else { evaluate(b) };
+        self.evals[ply] = static_eval;
+        // Is the position getting better for us compared with two plies ago?
+        let improving = self.opts.improving
+            && !in_check
+            && ply >= 2
+            && self.evals[ply - 2] > -INF
+            && static_eval > self.evals[ply - 2];
 
         // Reverse futility pruning: if the static eval is far above beta at shallow depth,
         // the position is almost certainly good enough to cut off without searching.
-        let rfp_margin = 80 * depth;
+        let rfp_margin = 80 * (depth - improving as i32);
         if !is_pv
             && !in_check
             && depth <= 6
@@ -398,7 +431,11 @@ impl Searcher {
                 if depth <= 5 && static_eval + 100 + 90 * depth <= alpha {
                     continue;
                 }
-                let lmp_limit = 3 + depth * depth;
+                let lmp_limit = if self.opts.improving && !improving {
+                    (3 + depth * depth) / 2
+                } else {
+                    3 + depth * depth
+                };
                 if depth <= 4 && legal >= lmp_limit as usize {
                     continue;
                 }
@@ -424,6 +461,9 @@ impl Searcher {
                     }
                     if m == self.killers[ply][0] || m == self.killers[ply][1] {
                         reduction -= 1;
+                    }
+                    if self.opts.improving && !improving {
+                        reduction += 1;
                     }
                     reduction = reduction.clamp(0, depth - 2);
                 }
