@@ -143,7 +143,34 @@ impl Searcher {
         let max_depth = limits.depth.min(MAX_PLY as i32 - 2);
         for depth in 1..=max_depth {
             self.iter_depth = depth;
-            let score = self.negamax(b, depth, -INF, INF, 0, true);
+            let score = if depth >= 5 {
+                // Aspiration window: search a narrow window around the last score and widen
+                // it only if the result falls outside.
+                let mut delta = 25;
+                let mut alpha = (result.score - delta).max(-INF);
+                let mut beta = (result.score + delta).min(INF);
+                loop {
+                    let s = self.negamax(b, depth, alpha, beta, 0, true);
+                    if self.aborted {
+                        break s;
+                    }
+                    if s <= alpha {
+                        beta = (alpha + beta) / 2;
+                        alpha = (s - delta).max(-INF);
+                    } else if s >= beta {
+                        beta = (s + delta).min(INF);
+                    } else {
+                        break s;
+                    }
+                    delta += delta / 2;
+                    if delta > 400 {
+                        alpha = -INF;
+                        beta = INF;
+                    }
+                }
+            } else {
+                self.negamax(b, depth, -INF, INF, 0, true)
+            };
             if self.aborted {
                 break;
             }
