@@ -15,6 +15,10 @@ pub const INF: i32 = 32_000;
 pub const MATE: i32 = 31_000;
 pub const MAX_PLY: usize = 128;
 const MATE_BOUND: i32 = MATE - MAX_PLY as i32;
+/// Marker in `Searcher::prev` for "no previous move" (root, after a null move).
+const NO_PREV: usize = usize::MAX;
+/// Number of (piece, square) combinations: 12 piece codes * 64 squares.
+const PT_SQ: usize = 768;
 
 /// Search features that can be switched on and off through UCI check options (all on by
 /// default; each passed SPRT), so any of them can be tested against the baseline with the same
@@ -24,6 +28,8 @@ pub struct Options {
     /// Track whether the static eval is rising compared with two plies ago and use that in
     /// reverse futility pruning, late move pruning and late move reductions.
     pub improving: bool,
+    /// Counter-move heuristic plus one-ply continuation history in quiet move ordering.
+    pub cont_hist: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +71,12 @@ pub struct Searcher {
     pub opts: Options,
     /// Static evaluation at each ply of the current line (-INF when in check).
     evals: [i32; MAX_PLY],
+    /// `piece * 64 + to` of the move that led to each ply, or NO_PREV.
+    prev: [usize; MAX_PLY],
+    /// Counter-move table indexed by the previous move's `piece * 64 + to`.
+    counters: Vec<Move>,
+    /// Continuation history `[prev piece/to][piece/to]`, flattened.
+    cont: Vec<i32>,
 }
 
 fn score_str(score: i32) -> String {
@@ -121,6 +133,7 @@ impl Searcher {
     pub fn set_flag(&mut self, name: &str, on: bool) -> bool {
         match name {
             "improving" => self.opts.improving = on,
+            "conthist" => self.opts.cont_hist = on,
             _ => return false,
         }
         true
@@ -130,6 +143,8 @@ impl Searcher {
     pub fn new_game(&mut self) {
         self.tt.clear();
         self.history = [[[0; 64]; 64]; 2];
+        self.cont.iter_mut().for_each(|x| *x = 0);
+        self.counters.iter_mut().for_each(|m| *m = Move::NONE);
     }
 
     pub fn new(stop: Arc<AtomicBool>) -> Box<Searcher> {
@@ -146,8 +161,11 @@ impl Searcher {
             history: [[[0; 64]; 64]; 2],
             pv: [[Move::NONE; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
-            opts: Options { improving: true },
+            opts: Options { improving: true, cont_hist: true },
             evals: [-INF; MAX_PLY],
+            prev: [NO_PREV; MAX_PLY],
+            counters: vec![Move::NONE; PT_SQ],
+            cont: vec![0; PT_SQ * PT_SQ],
         })
     }
 
@@ -158,7 +176,13 @@ impl Searcher {
         self.aborted = false;
         self.tt.new_search();
         self.killers = [[Move::NONE; 2]; MAX_PLY];
+        self.prev = [NO_PREV; MAX_PLY];
         self.evals = [-INF; MAX_PLY];
+        if self.opts.cont_hist {
+            for h in self.cont.iter_mut() {
+                *h /= 2;
+            }
+        }
         for side in self.history.iter_mut() {
             for from in side.iter_mut() {
                 for h in from.iter_mut() {
@@ -293,7 +317,18 @@ impl Searcher {
                 } else if m == self.killers[ply][1] {
                     79_000
                 } else {
-                    self.history[us][m.from()][m.to()]
+                    let mut h = self.history[us][m.from()][m.to()];
+                    if self.opts.cont_hist {
+                        let prev = self.prev[ply];
+                        if prev < PT_SQ {
+                            if self.counters[prev] == m {
+                                h = 78_000;
+                            } else {
+                                h += self.cont[prev * PT_SQ + (b.mailbox[m.from()] as usize) * 64 + m.to()];
+                            }
+                        }
+                    }
+                    h
                 };
             }
             list.scores[i] = s;
@@ -399,6 +434,7 @@ impl Searcher {
             && static_eval >= beta
         {
             let r = 2 + (depth >= 6) as i32;
+            self.prev[ply + 1] = NO_PREV;
             b.make_null();
             let score = -self.negamax(b, depth - 1 - r, -beta, -beta + 1, ply + 1, false);
             b.undo_null();
@@ -441,10 +477,13 @@ impl Searcher {
                 }
             }
 
+            let moved = b.mailbox[m.from()] as usize;
+
             if !b.make_move_legal(m) {
                 continue;
             }
             legal += 1;
+            self.prev[ply + 1] = moved * 64 + m.to();
 
             // Principal variation search: the first move gets the full window; later
             // moves get a null window and are only re-searched if they beat alpha.
@@ -503,6 +542,14 @@ impl Searcher {
                             let bonus = (depth * depth).min(400);
                             let h = &mut self.history[us][m.from()][m.to()];
                             *h += bonus - *h * bonus / 16384;
+                            if self.opts.cont_hist {
+                                let prev = self.prev[ply];
+                                if prev < PT_SQ {
+                                    self.counters[prev] = m;
+                                    let c = &mut self.cont[prev * PT_SQ + moved * 64 + m.to()];
+                                    *c += bonus - *c * bonus / 16384;
+                                }
+                            }
                         }
                         break;
                     }
