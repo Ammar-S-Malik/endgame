@@ -22,7 +22,7 @@ const PT_SQ: usize = 768;
 
 /// Search features that can be switched on and off through UCI check options (all on by
 /// default; each passed SPRT), so any of them can be tested against the baseline with the same
-/// binary: `python tools/sprt.py ENGINE ENGINE --old-opt Improving=false`.
+/// binary: `python tools/sprt.py ENGINE ENGINE --old-opt Singular=false`.
 #[derive(Clone, Copy, Default)]
 pub struct Options {
     /// Track whether the static eval is rising compared with two plies ago and use that in
@@ -30,6 +30,8 @@ pub struct Options {
     pub improving: bool,
     /// Counter-move heuristic plus one-ply continuation history in quiet move ordering.
     pub cont_hist: bool,
+    /// Singular extensions: extend a hash move that is clearly better than all alternatives.
+    pub singular: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +75,8 @@ pub struct Searcher {
     evals: [i32; MAX_PLY],
     /// `piece * 64 + to` of the move that led to each ply, or NO_PREV.
     prev: [usize; MAX_PLY],
+    /// Move excluded from the search at a ply (set only for a singular-extension search).
+    excluded: [Move; MAX_PLY],
     /// Counter-move table indexed by the previous move's `piece * 64 + to`.
     counters: Vec<Move>,
     /// Continuation history `[prev piece/to][piece/to]`, flattened.
@@ -134,6 +138,7 @@ impl Searcher {
         match name {
             "improving" => self.opts.improving = on,
             "conthist" => self.opts.cont_hist = on,
+            "singular" => self.opts.singular = on,
             _ => return false,
         }
         true
@@ -161,9 +166,10 @@ impl Searcher {
             history: [[[0; 64]; 64]; 2],
             pv: [[Move::NONE; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
-            opts: Options { improving: true, cont_hist: true },
+            opts: Options { improving: true, cont_hist: true, singular: true },
             evals: [-INF; MAX_PLY],
             prev: [NO_PREV; MAX_PLY],
+            excluded: [Move::NONE; MAX_PLY],
             counters: vec![Move::NONE; PT_SQ],
             cont: vec![0; PT_SQ * PT_SQ],
         })
@@ -177,6 +183,7 @@ impl Searcher {
         self.tt.new_search();
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         self.prev = [NO_PREV; MAX_PLY];
+        self.excluded = [Move::NONE; MAX_PLY];
         self.evals = [-INF; MAX_PLY];
         if self.opts.cont_hist {
             for h in self.cont.iter_mut() {
@@ -361,6 +368,9 @@ impl Searcher {
         allow_null: bool,
     ) -> i32 {
         self.pv_len[ply] = 0;
+        // A move excluded by a singular-extension search that is re-entering this ply.
+        let excl = self.excluded[ply];
+        self.excluded[ply] = Move::NONE;
         if self.check_abort() {
             return 0;
         }
@@ -384,9 +394,15 @@ impl Searcher {
         // in non-PV nodes (null window) so the principal variation stays intact.
         let is_pv = beta - alpha > 1;
         let mut tt_move = Move::NONE;
+        let mut tt_score: i32 = 0;
+        let mut tt_depth: i32 = -1;
+        let mut tt_flag: u8 = FLAG_UPPER;
         if let Some(e) = self.tt.probe(b.hash) {
             tt_move = Move(e.mv);
-            if ply > 0 && !is_pv && e.depth as i32 >= depth {
+            tt_score = score_from_tt(e.score as i32, ply);
+            tt_depth = e.depth as i32;
+            tt_flag = e.flag;
+            if ply > 0 && !is_pv && excl == Move::NONE && e.depth as i32 >= depth {
                 let s = score_from_tt(e.score as i32, ply);
                 match e.flag {
                     FLAG_EXACT => return s,
@@ -417,6 +433,7 @@ impl Searcher {
         let rfp_margin = 80 * (depth - improving as i32);
         if !is_pv
             && !in_check
+            && excl == Move::NONE
             && depth <= 6
             && beta.abs() < MATE_BOUND
             && static_eval - rfp_margin >= beta
@@ -426,6 +443,7 @@ impl Searcher {
 
         // Null-move pruning: if we pass and still beat beta, this node is very likely a cutoff.
         if allow_null
+            && excl == Move::NONE
             && !in_check
             && depth >= 3
             && ply > 0
@@ -459,6 +477,9 @@ impl Searcher {
         for i in 0..list.len {
             Self::pick_best(&mut list, i);
             let m = list.moves[i];
+            if m == excl {
+                continue;
+            }
 
             // Shallow-depth pruning of quiet moves once we already have a legal move:
             // futility (the eval is too far below alpha for a quiet move to recover) and
@@ -479,6 +500,35 @@ impl Searcher {
 
             let moved = b.mailbox[m.from()] as usize;
 
+            // Singular extension: if the hash move is far better than every alternative
+            // (all other moves fail low against a lowered bound in a reduced search), it is
+            // probably the only good move, so search it one ply deeper.
+            let mut ext: i32 = 0;
+            if self.opts.singular
+                && excl == Move::NONE
+                && ply > 0
+                && depth >= 8
+                && m == tt_move
+                && tt_depth >= depth - 3
+                && tt_flag != FLAG_UPPER
+                && tt_score.abs() < MATE_BOUND
+            {
+                let sbeta = tt_score - 2 * depth;
+                self.excluded[ply] = m;
+                let s = self.negamax(b, (depth - 1) / 2, sbeta - 1, sbeta, ply, false);
+                // The verification search shared this ply's principal-variation slot.
+                self.pv_len[ply] = 0;
+                if self.aborted {
+                    return 0;
+                }
+                if s < sbeta {
+                    ext = 1;
+                } else if sbeta >= beta {
+                    // Even without the hash move the position beats beta: cut off.
+                    return sbeta;
+                }
+            }
+
             if !b.make_move_legal(m) {
                 continue;
             }
@@ -488,7 +538,7 @@ impl Searcher {
             // Principal variation search: the first move gets the full window; later
             // moves get a null window and are only re-searched if they beat alpha.
             let score = if legal == 1 {
-                -self.negamax(b, depth - 1, -beta, -alpha, ply + 1, true)
+                -self.negamax(b, depth - 1 + ext, -beta, -alpha, ply + 1, true)
             } else {
                 // Late move reductions: quiet moves tried late in the ordering are probably
                 // bad, so search them shallower first and only look deeper if they surprise us.
@@ -506,12 +556,12 @@ impl Searcher {
                     }
                     reduction = reduction.clamp(0, depth - 2);
                 }
-                let mut s = -self.negamax(b, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, true);
+                let mut s = -self.negamax(b, depth - 1 + ext - reduction, -alpha - 1, -alpha, ply + 1, true);
                 if s > alpha && reduction > 0 && !self.aborted {
-                    s = -self.negamax(b, depth - 1, -alpha - 1, -alpha, ply + 1, true);
+                    s = -self.negamax(b, depth - 1 + ext, -alpha - 1, -alpha, ply + 1, true);
                 }
                 if s > alpha && s < beta && !self.aborted {
-                    s = -self.negamax(b, depth - 1, -beta, -alpha, ply + 1, true);
+                    s = -self.negamax(b, depth - 1 + ext, -beta, -alpha, ply + 1, true);
                 }
                 s
             };
@@ -558,6 +608,10 @@ impl Searcher {
         }
 
         if legal == 0 {
+            if excl != Move::NONE {
+                // The excluded move was the only legal one.
+                return alpha;
+            }
             return if in_check { -MATE + ply as i32 } else { 0 };
         }
 
@@ -570,7 +624,9 @@ impl Searcher {
         };
         // A fail-low node has no meaningful best move.
         let store_move = if flag == FLAG_UPPER { Move::NONE } else { best_move };
-        self.tt.store(b.hash, store_move, score_to_tt(best, ply), depth, flag);
+        if excl == Move::NONE {
+            self.tt.store(b.hash, store_move, score_to_tt(best, ply), depth, flag);
+        }
         best
     }
 
