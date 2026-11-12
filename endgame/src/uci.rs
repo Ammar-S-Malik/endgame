@@ -116,6 +116,68 @@ fn run_bench(depth: i32, stop: &Arc<AtomicBool>) {
     println!("\n{total} nodes {ms} ms {} nps", total * 1000 / ms);
 }
 
+/// Random but roughly balanced opening for testing: `plies` random legal moves from the
+/// start position, rejected unless a shallow search says neither side is clearly better.
+fn gen_opening(plies: usize, seed: u64, endgame: bool, stop: &Arc<AtomicBool>) -> String {
+    let mut searcher = Searcher::new(stop.clone());
+    searcher.set_hash_mb(1);
+    for attempt in 0..200u64 {
+        let mut state = seed
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(attempt.wrapping_mul(0xD1B5_4A32_D192_ED03))
+            | 1;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut board = Board::startpos();
+        let mut moves = Vec::new();
+        let mut ok = true;
+        for _ in 0..plies {
+            let legal = legal_moves(&mut board);
+            if legal.is_empty() {
+                ok = false;
+                break;
+            }
+            let m = legal[(next() % legal.len() as u64) as usize];
+            moves.push(m.to_uci());
+            board.make_move(m);
+        }
+        if !ok || legal_moves(&mut board).is_empty() {
+            continue;
+        }
+        // Endgame starts: keep playing random moves, preferring captures, until little
+        // material is left.
+        if endgame {
+            for _ in 0..80 {
+                if (board.occ[0] | board.occ[1]).count_ones() <= 12 {
+                    break;
+                }
+                let legal = legal_moves(&mut board);
+                if legal.is_empty() {
+                    ok = false;
+                    break;
+                }
+                let caps: Vec<Move> = legal.iter().copied().filter(|m| m.is_capture()).collect();
+                let pool = if !caps.is_empty() && next() % 100 < 70 { &caps } else { &legal };
+                let m = pool[(next() % pool.len() as u64) as usize];
+                moves.push(m.to_uci());
+                board.make_move(m);
+            }
+            if !ok || (board.occ[0] | board.occ[1]).count_ones() > 14 || legal_moves(&mut board).is_empty() {
+                continue;
+            }
+        }
+        let r = searcher.search(&mut board, &Limits::fixed_depth(4), false);
+        if r.score.abs() <= if endgame { 150 } else { 80 } {
+            return moves.join(" ");
+        }
+    }
+    String::new()
+}
+
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let stop = Arc::new(AtomicBool::new(false));
@@ -184,6 +246,13 @@ pub fn run() {
             // A `stop` that arrives while idle is consumed here.
             "stop" => stop.store(false, Ordering::SeqCst),
             "d" => print!("{}", board.display()),
+            // Non-standard helper for the match script: genopening <plies> <seed>
+            "genopening" => {
+                let plies = rest.first().and_then(|s| s.parse().ok()).unwrap_or(8);
+                let seed = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(1);
+                let endgame = rest.get(2) == Some(&"endgame");
+                println!("opening {}", gen_opening(plies, seed, endgame, &stop));
+            }
             // Non-standard helper used by the match script to adjudicate games.
             "status" => {
                 let status = if legal_moves(&mut board).is_empty() {
