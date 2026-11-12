@@ -377,6 +377,20 @@ impl Searcher {
         for i in 0..list.len {
             Self::pick_best(&mut list, i);
             let m = list.moves[i];
+
+            // Shallow-depth pruning of quiet moves once we already have a legal move:
+            // futility (the eval is too far below alpha for a quiet move to recover) and
+            // late move pruning (very late quiet moves at low depth rarely matter).
+            if !is_pv && !in_check && legal > 0 && m.is_quiet() && best > -MATE_BOUND {
+                if depth <= 5 && static_eval + 100 + 90 * depth <= alpha {
+                    continue;
+                }
+                let lmp_limit = 3 + depth * depth;
+                if depth <= 4 && legal >= lmp_limit as usize {
+                    continue;
+                }
+            }
+
             if !b.make_move_legal(m) {
                 continue;
             }
