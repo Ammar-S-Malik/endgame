@@ -41,6 +41,8 @@ pub struct SearchResult {
 pub struct Searcher {
     stop: Arc<AtomicBool>,
     tt: TranspositionTable,
+    /// `lmr[depth][move_number]`: how many plies to shave off late quiet moves.
+    lmr: [[i32; 64]; 64],
     nodes: u64,
     start: Instant,
     hard_ms: u64,
@@ -86,6 +88,16 @@ fn score_from_tt(s: i32, ply: usize) -> i32 {
     }
 }
 
+fn build_lmr() -> [[i32; 64]; 64] {
+    let mut t = [[0i32; 64]; 64];
+    for d in 1..64 {
+        for i in 1..64 {
+            t[d][i] = (0.75 + (d as f64).ln() * (i as f64).ln() / 2.25) as i32;
+        }
+    }
+    t
+}
+
 impl Searcher {
     pub fn set_hash_mb(&mut self, mb: usize) {
         self.tt.resize(mb);
@@ -101,6 +113,7 @@ impl Searcher {
         Box::new(Searcher {
             stop,
             tt: TranspositionTable::new(16),
+            lmr: build_lmr(),
             nodes: 0,
             start: Instant::now(),
             hard_ms: u64::MAX,
@@ -401,7 +414,23 @@ impl Searcher {
             let score = if legal == 1 {
                 -self.negamax(b, depth - 1, -beta, -alpha, ply + 1, true)
             } else {
-                let mut s = -self.negamax(b, depth - 1, -alpha - 1, -alpha, ply + 1, true);
+                // Late move reductions: quiet moves tried late in the ordering are probably
+                // bad, so search them shallower first and only look deeper if they surprise us.
+                let mut reduction = 0;
+                if depth >= 3 && legal >= 4 && m.is_quiet() && !in_check && !b.in_check() {
+                    reduction = self.lmr[(depth as usize).min(63)][legal.min(63)];
+                    if is_pv {
+                        reduction -= 1;
+                    }
+                    if m == self.killers[ply][0] || m == self.killers[ply][1] {
+                        reduction -= 1;
+                    }
+                    reduction = reduction.clamp(0, depth - 2);
+                }
+                let mut s = -self.negamax(b, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, true);
+                if s > alpha && reduction > 0 && !self.aborted {
+                    s = -self.negamax(b, depth - 1, -alpha - 1, -alpha, ply + 1, true);
+                }
                 if s > alpha && s < beta && !self.aborted {
                     s = -self.negamax(b, depth - 1, -beta, -alpha, ply + 1, true);
                 }
