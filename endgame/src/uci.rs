@@ -179,6 +179,10 @@ fn gen_opening(plies: usize, seed: u64, endgame: bool, stop: &Arc<AtomicBool>) -
 }
 
 pub fn run() {
+    // The engine ships with a network; `setoption name UseNNUE value false` switches it off.
+    if let Err(e) = crate::nnue::load_default() {
+        eprintln!("could not load the embedded network: {e}");
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<String>();
@@ -217,6 +221,8 @@ pub fn run() {
                 println!("id name Endgame {}", env!("CARGO_PKG_VERSION"));
                 println!("id author Ammar Malik");
                 println!("option name Hash type spin default 16 min 1 max 1024");
+                println!("option name EvalFile type string default <empty>");
+                println!("option name UseNNUE type check default true");
                 println!("option name Improving type check default true");
                 println!("option name ContHist type check default true");
                 println!("option name Singular type check default true");
@@ -227,6 +233,30 @@ pub fn run() {
                 // setoption name Hash value 64
                 let lower: Vec<String> = rest.iter().map(|t| t.to_lowercase()).collect();
                 if lower.first().map(String::as_str) == Some("name")
+                    && lower.get(1).map(String::as_str) == Some("usennue")
+                {
+                    if lower.get(3).map(String::as_str) == Some("false") {
+                        crate::nnue::disable();
+                    } else if let Err(e) = crate::nnue::load_default() {
+                        println!("info string could not load network: {e}");
+                    }
+                    board.refresh_nnue();
+                } else if lower.first().map(String::as_str) == Some("name")
+                    && lower.get(1).map(String::as_str) == Some("evalfile")
+                {
+                    // Keep the original case of the path.
+                    let path = rest.iter().skip_while(|t| t.to_lowercase() != "value").skip(1);
+                    let path = path.cloned().collect::<Vec<_>>().join(" ");
+                    if !path.is_empty() && path != "<empty>" {
+                        match crate::nnue::load_file(&path) {
+                            Ok(()) => {
+                                board.refresh_nnue();
+                                println!("info string loaded network {path}");
+                            }
+                            Err(e) => println!("info string could not load network: {e}"),
+                        }
+                    }
+                } else if lower.first().map(String::as_str) == Some("name")
                     && lower.get(1).map(String::as_str) == Some("hash")
                 {
                     if let Some(mb) = lower.get(3).and_then(|v| v.parse::<usize>().ok()) {

@@ -3,6 +3,7 @@
 
 use crate::attacks::*;
 use crate::eval::{scratch_sums, EG_TABLE, MG_TABLE, PHASE_WEIGHT, VALUE};
+use crate::nnue;
 use crate::types::*;
 use std::sync::OnceLock;
 
@@ -76,6 +77,8 @@ struct Undo {
     ep: u8,
     halfmove: u32,
     hash: u64,
+    /// NNUE accumulators before the move; restored on undo.
+    acc: nnue::Accumulators,
 }
 
 #[derive(Clone)]
@@ -94,6 +97,8 @@ pub struct Board {
     pub mg: i32,
     pub eg: i32,
     pub phase: i32,
+    /// NNUE accumulators (both perspectives); only maintained while a network is loaded.
+    pub acc: nnue::Accumulators,
     undo: Vec<Undo>,
     /// Hash of every position since the start of the game (current one last).
     keys: Vec<u64>,
@@ -114,6 +119,7 @@ impl Board {
             mg: 0,
             eg: 0,
             phase: 0,
+            acc: [[0; nnue::H]; 2],
             undo: Vec::with_capacity(512),
             keys: Vec::with_capacity(512),
         }
@@ -183,6 +189,7 @@ impl Board {
         b.mg = mg;
         b.eg = eg;
         b.phase = phase;
+        b.refresh_nnue();
         b.keys.push(b.hash);
         Ok(b)
     }
@@ -327,6 +334,13 @@ impl Board {
             }
         }
         res
+    }
+
+    /// Rebuild the NNUE accumulators from the current pieces (no-op without a loaded network).
+    pub fn refresh_nnue(&mut self) {
+        if let Some(net) = nnue::net() {
+            self.acc = net.refresh(self);
+        }
     }
 
     /// Recompute the hash from scratch (used at setup and in tests).
@@ -475,6 +489,13 @@ impl Board {
             EMPTY
         };
 
+        // Every piece this move adds or removes, as (piece code, square, added): used to update
+        // the NNUE accumulators once the whole move has been played. At most 5 (capture,
+        // move, and a castling rook).
+        let mut changes = [(0usize, 0usize, false); 5];
+        let mut nch = 0usize;
+        let old_ksq = [self.king_sq(WHITE), self.king_sq(BLACK)];
+
         self.undo.push(Undo {
             mv: m,
             captured,
@@ -482,6 +503,7 @@ impl Board {
             ep: self.ep,
             halfmove: self.halfmove,
             hash: self.hash,
+            acc: self.acc,
         });
 
         // Clear the old en passant square from the hash.
@@ -493,22 +515,36 @@ impl Board {
         // Remove the captured piece.
         if flags == FLAG_EP {
             self.remove_piece(them, PAWN, ep_cap_sq);
+            changes[nch] = (them * 6 + PAWN, ep_cap_sq, false);
+            nch += 1;
         } else if captured != EMPTY {
             self.remove_piece(them, (captured % 6) as usize, to);
+            changes[nch] = (captured as usize, to, false);
+            nch += 1;
         }
 
         // Move the piece (promoting if needed).
         self.remove_piece(us, pt, from);
+        changes[nch] = (us * 6 + pt, from, false);
+        nch += 1;
         let placed = if m.is_promo() { m.promo_piece() } else { pt };
         self.add_piece(us, placed, to);
+        changes[nch] = (us * 6 + placed, to, true);
+        nch += 1;
 
         // Move the rook when castling.
         if flags == FLAG_KCASTLE {
             self.remove_piece(us, ROOK, to + 1);
             self.add_piece(us, ROOK, to - 1);
+            changes[nch] = (us * 6 + ROOK, to + 1, false);
+            changes[nch + 1] = (us * 6 + ROOK, to - 1, true);
+            nch += 2;
         } else if flags == FLAG_QCASTLE {
             self.remove_piece(us, ROOK, to - 2);
             self.add_piece(us, ROOK, to + 1);
+            changes[nch] = (us * 6 + ROOK, to - 2, false);
+            changes[nch + 1] = (us * 6 + ROOK, to + 1, true);
+            nch += 2;
         }
 
         self.halfmove = if pt == PAWN || captured != EMPTY { 0 } else { self.halfmove + 1 };
@@ -527,6 +563,11 @@ impl Board {
         self.hash ^= z.side;
         if us == BLACK {
             self.fullmove += 1;
+        }
+        if let Some(net) = nnue::net() {
+            let mut acc = self.acc;
+            net.apply(&mut acc, self, &changes[..nch], old_ksq);
+            self.acc = acc;
         }
         self.keys.push(self.hash);
     }
@@ -567,6 +608,7 @@ impl Board {
         self.ep = u.ep;
         self.halfmove = u.halfmove;
         self.hash = u.hash;
+        self.acc = u.acc;
         if us == BLACK {
             self.fullmove -= 1;
         }
@@ -595,6 +637,7 @@ impl Board {
             ep: self.ep,
             halfmove: self.halfmove,
             hash: self.hash,
+            acc: self.acc,
         });
         if self.ep != NO_SQ {
             self.hash ^= z.ep[(self.ep % 8) as usize];
