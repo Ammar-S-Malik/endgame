@@ -71,6 +71,7 @@ pub const TUNABLES: &[Tunable] = &[
     Tunable { name: "HistPrune", default: 2187, min: 256, max: 8192 },
     Tunable { name: "HistLmr", default: 7947, min: 2048, max: 32768 },
     Tunable { name: "NmpDiv", default: 206, min: 50, max: 500 },
+    Tunable { name: "QsFutility", default: 142, min: 0, max: 500 },
 ];
 
 /// Current values of the tunable search constants (see `TUNABLES`).
@@ -102,6 +103,8 @@ pub struct Params {
     pub hist_lmr: i32,
     /// Null-move reduction grows by one ply per nmp_div centipawns the eval is above beta.
     pub nmp_div: i32,
+    /// Quiescence futility: skip captures that cannot lift the eval to alpha with this margin.
+    pub qs_futility: i32,
 }
 
 impl Default for Params {
@@ -123,6 +126,7 @@ impl Default for Params {
             hist_prune: 0,
             hist_lmr: 0,
             nmp_div: 0,
+            qs_futility: 0,
         };
         for t in TUNABLES {
             *p.slot(&t.name.to_lowercase()).expect("every tunable has a field") = t.default;
@@ -150,6 +154,7 @@ impl Params {
             "histprune" => &mut self.hist_prune,
             "histlmr" => &mut self.hist_lmr,
             "nmpdiv" => &mut self.nmp_div,
+            "qsfutility" => &mut self.qs_futility,
             _ => return None,
         })
     }
@@ -995,39 +1000,103 @@ impl Searcher {
             return evaluate(b);
         }
 
-        let stand_pat = evaluate(b);
-        if stand_pat >= beta {
-            return stand_pat;
+        let mut tt_move = Move::NONE;
+        let mut tt_entry = None;
+        if let Some(e) = self.tt.probe(b.hash) {
+            let s = score_from_tt(e.score as i32, ply);
+            match e.flag {
+                FLAG_EXACT => return s,
+                FLAG_LOWER if s >= beta => return s,
+                FLAG_UPPER if s <= alpha => return s,
+                _ => {}
+            }
+            tt_move = Move(e.mv);
+            tt_entry = Some((s, e.flag));
         }
-        if stand_pat > alpha {
-            alpha = stand_pat;
+
+        let in_check = b.in_check();
+        let orig_alpha = alpha;
+        let mut best;
+        let mut stand_pat = -INF;
+        if in_check {
+            // No standing pat in check: every evasion is searched.
+            best = -INF;
+        } else {
+            stand_pat = self.corrected_eval(b, evaluate(b));
+            if let Some((s, f)) = tt_entry {
+                if s.abs() < MATE_BOUND
+                    && ((f == FLAG_LOWER && s > stand_pat) || (f == FLAG_UPPER && s < stand_pat))
+                {
+                    stand_pat = s;
+                }
+            }
+            if stand_pat >= beta {
+                return stand_pat;
+            }
+            if stand_pat > alpha {
+                alpha = stand_pat;
+            }
+            best = stand_pat;
         }
 
         let mut list = MoveList::new();
-        generate(b, &mut list, true);
-        self.score_moves(b, &mut list, ply, Move::NONE);
+        generate(b, &mut list, !in_check);
+        self.score_moves(b, &mut list, ply, tt_move);
 
+        let mut best_move = Move::NONE;
+        let mut legal = 0;
         for i in 0..list.len {
             Self::pick_best(&mut list, i);
             let m = list.moves[i];
-            if m.is_capture() && !m.is_promo() && !b.see_ge(m, 0) {
+            if !in_check {
+                if m.is_capture() && !m.is_promo() {
+                    // Delta pruning: even winning the victim cannot lift us to alpha.
+                    if stand_pat + VALUE[victim(b, m)] + self.params.qs_futility <= alpha
+                        && !b.see_ge(m, 1)
+                    {
+                        continue;
+                    }
+                    if !b.see_ge(m, 0) {
+                        continue;
+                    }
+                }
+            } else if legal > 0 && best > -MATE_BOUND && m.is_quiet() && !b.see_ge(m, 0) {
+                // In check with an escape already found: skip evasions that hang material.
                 continue;
             }
             if !b.make_move_legal(m) {
                 continue;
             }
+            legal += 1;
             let score = -self.qsearch(b, -beta, -alpha, ply + 1);
             b.undo_move();
             if self.aborted {
                 return 0;
             }
-            if score >= beta {
-                return score;
-            }
-            if score > alpha {
-                alpha = score;
+            if score > best {
+                best = score;
+                if score > alpha {
+                    alpha = score;
+                    best_move = m;
+                    if score >= beta {
+                        break;
+                    }
+                }
             }
         }
-        alpha
+
+        if in_check && legal == 0 {
+            return -MATE + ply as i32;
+        }
+
+        let flag = if best >= beta {
+            FLAG_LOWER
+        } else if best > orig_alpha {
+            FLAG_EXACT
+        } else {
+            FLAG_UPPER
+        };
+        self.tt.store(b.hash, best_move, score_to_tt(best, ply), 0, flag);
+        best
     }
 }
