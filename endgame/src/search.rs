@@ -22,7 +22,7 @@ const PT_SQ: usize = 768;
 
 /// History tables saturate at +-HIST_MAX (the "gravity" update keeps them inside it).
 const HIST_MAX: i32 = 16_384;
-/// Most quiet moves remembered per node for history maluses.
+/// Most quiet / capture moves remembered per node for history maluses.
 const MAX_TRIED: usize = 64;
 
 /// Search features that can be switched on and off through UCI check options (all on by
@@ -176,6 +176,8 @@ pub struct Searcher {
     killers: [[Move; 2]; MAX_PLY],
     /// Quiet history `[side][from][to]`.
     history: [[[i16; 64]; 64]; 2],
+    /// Capture history `[piece * 64 + to][captured piece type]`, flattened.
+    cap_hist: Vec<i16>,
     pv: [[Move; MAX_PLY]; MAX_PLY],
     pv_len: [usize; MAX_PLY],
     pub opts: Options,
@@ -251,6 +253,16 @@ fn gravity(e: &mut i16, bonus: i32) {
     *e = (v + bonus - v * bonus.abs() / HIST_MAX) as i16;
 }
 
+/// Captured piece type of a capture.
+#[inline]
+fn victim(b: &Board, m: Move) -> usize {
+    if m.flags() == FLAG_EP {
+        PAWN
+    } else {
+        (b.mailbox[m.to()] % 6) as usize
+    }
+}
+
 impl Searcher {
     pub fn set_hash_mb(&mut self, mb: usize) {
         self.tt.resize(mb);
@@ -286,6 +298,7 @@ impl Searcher {
     pub fn new_game(&mut self) {
         self.tt.clear();
         self.history = [[[0; 64]; 64]; 2];
+        self.cap_hist.fill(0);
         self.cont.fill(0);
         self.counters.fill(Move::NONE);
     }
@@ -304,6 +317,7 @@ impl Searcher {
             iter_depth: 0,
             killers: [[Move::NONE; 2]; MAX_PLY],
             history: [[[0; 64]; 64]; 2],
+            cap_hist: vec![0; PT_SQ * 6],
             pv: [[Move::NONE; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
             opts: Options { improving: true, cont_hist: true, singular: true },
@@ -330,6 +344,7 @@ impl Searcher {
         if self.opts.cont_hist {
             self.cont.iter_mut().for_each(|h| *h /= 2);
         }
+        self.cap_hist.iter_mut().for_each(|h| *h /= 2);
         for h in self.history.iter_mut().flatten().flatten() {
             *h /= 2;
         }
@@ -472,6 +487,11 @@ impl Searcher {
         }
     }
 
+    #[inline]
+    fn cap_index(b: &Board, m: Move) -> usize {
+        ((b.mailbox[m.from()] as usize) * 64 + m.to()) * 6 + victim(b, m)
+    }
+
     fn score_moves(&self, b: &Board, list: &mut MoveList, ply: usize, tt_move: Move) {
         let us = b.side;
         for i in 0..list.len {
@@ -482,16 +502,10 @@ impl Searcher {
             }
             let mut s = 0;
             if m.is_capture() {
-                let victim = if m.flags() == FLAG_EP {
-                    PAWN
-                } else {
-                    (b.mailbox[m.to()] % 6) as usize
-                };
-                let attacker = (b.mailbox[m.from()] % 6) as usize;
-                // Most valuable victim, least valuable attacker; captures that lose material
+                // Victim value first, then the capture history; captures that lose material
                 // on the exchange sink below the quiet moves.
-                let mvv = VALUE[victim] * 10 - VALUE[attacker] / 10;
-                s += if b.see_ge(m, 0) { 100_000 + mvv } else { -200_000 + mvv };
+                let base = VALUE[victim(b, m)] * 16 + self.cap_hist[Self::cap_index(b, m)] as i32 / 8;
+                s = if b.see_ge(m, 0) { 100_000 + base } else { -200_000 + base };
             }
             if m.is_promo() {
                 s += 90_000 + m.promo_piece() as i32 * 1000;
@@ -675,9 +689,11 @@ impl Searcher {
         let mut legal = 0;
         let mut best = -INF;
         let mut best_move = Move::NONE;
-        // Quiet moves searched without causing a cutoff, for history maluses: (move, moved piece).
+        // Moves searched without causing a cutoff, for history maluses: (move, moved piece).
         let mut quiets: [(Move, usize); MAX_TRIED] = [(Move::NONE, 0); MAX_TRIED];
         let mut n_quiets = 0;
+        let mut captures: [Move; MAX_TRIED] = [Move::NONE; MAX_TRIED];
+        let mut n_captures = 0;
 
         for i in 0..list.len {
             Self::pick_best(&mut list, i);
@@ -736,6 +752,7 @@ impl Searcher {
                 }
             }
 
+            let cap_idx = if m.is_capture() { Self::cap_index(b, m) } else { 0 };
             if !b.make_move_legal(m) {
                 continue;
             }
@@ -806,14 +823,26 @@ impl Searcher {
                             for &(q, pc) in &quiets[..n_quiets] {
                                 self.update_quiet(us, q, pc, ply, -bonus);
                             }
+                        } else if m.is_capture() {
+                            gravity(&mut self.cap_hist[cap_idx], bonus);
+                        }
+                        for &c in &captures[..n_captures] {
+                            // Recompute the index on the restored board.
+                            let idx = Self::cap_index(b, c);
+                            gravity(&mut self.cap_hist[idx], -bonus);
                         }
                         break;
                     }
                 }
             }
-            if quiet && n_quiets < MAX_TRIED {
-                quiets[n_quiets] = (m, moved);
-                n_quiets += 1;
+            if quiet {
+                if n_quiets < MAX_TRIED {
+                    quiets[n_quiets] = (m, moved);
+                    n_quiets += 1;
+                }
+            } else if m.is_capture() && n_captures < MAX_TRIED {
+                captures[n_captures] = m;
+                n_captures += 1;
             }
         }
 
