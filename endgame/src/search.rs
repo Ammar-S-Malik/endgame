@@ -1,6 +1,9 @@
-//! Search: iterative deepening, negamax alpha-beta, quiescence search,
-//! null-move pruning, check extensions, and move ordering (MVV-LVA,
-//! killer moves, history heuristic).
+//! Search: iterative deepening, negamax alpha-beta (PVS), quiescence search with check
+//! evasions, null-move pruning, check and singular extensions, and move ordering from the hash
+//! move, SEE, killers, counter moves and several history tables (quiet, capture and 1- and
+//! 2-ply continuation history). The static evaluation is adjusted by correction histories that
+//! learn how far the evaluation of a pawn structure / piece placement tends to be from what the
+//! search finds.
 
 use crate::board::Board;
 use crate::eval::{evaluate, VALUE};
