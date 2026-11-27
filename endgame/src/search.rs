@@ -56,6 +56,7 @@ pub const TUNABLES: &[Tunable] = &[
     Tunable { name: "SeMargin", default: 2, min: 1, max: 8 },
     Tunable { name: "LmrBase", default: 75, min: 0, max: 200 },
     Tunable { name: "LmrDiv", default: 225, min: 100, max: 500 },
+    Tunable { name: "NmpDiv", default: 206, min: 50, max: 500 },
 ];
 
 /// Current values of the tunable search constants (see `TUNABLES`).
@@ -77,6 +78,8 @@ pub struct Params {
     /// Late move reductions: base / 100 + ln(depth) * ln(move number) / (div / 100).
     pub lmr_base: i32,
     pub lmr_div: i32,
+    /// Null-move reduction grows by one ply per nmp_div centipawns the eval is above beta.
+    pub nmp_div: i32,
 }
 
 impl Default for Params {
@@ -93,6 +96,7 @@ impl Default for Params {
             se_margin: 0,
             lmr_base: 0,
             lmr_div: 0,
+            nmp_div: 0,
         };
         for t in TUNABLES {
             *p.slot(&t.name.to_lowercase()).expect("every tunable has a field") = t.default;
@@ -115,6 +119,7 @@ impl Params {
             "semargin" => &mut self.se_margin,
             "lmrbase" => &mut self.lmr_base,
             "lmrdiv" => &mut self.lmr_div,
+            "nmpdiv" => &mut self.nmp_div,
             _ => return None,
         })
     }
@@ -592,15 +597,17 @@ impl Searcher {
 
         // Null-move pruning: if we pass and still beat beta, this node is very likely a cutoff.
         if allow_null
+            && !is_pv
             && excl == Move::NONE
             && !in_check
             && depth >= 3
             && ply > 0
-            && beta < MATE_BOUND
+            && beta.abs() < MATE_BOUND
             && b.has_non_pawn_material(b.side)
             && eval >= beta
+            && static_eval >= beta - 20 * depth + 160
         {
-            let r = 2 + (depth >= 6) as i32;
+            let r = 3 + depth / 3 + ((eval - beta) / self.params.nmp_div.max(1)).min(3);
             self.prev[ply + 1] = NO_PREV;
             b.make_null();
             let score = -self.negamax(b, depth - 1 - r, -beta, -beta + 1, ply + 1, false);
@@ -609,7 +616,7 @@ impl Searcher {
                 return 0;
             }
             if score >= beta {
-                return beta;
+                return if score >= MATE_BOUND { beta } else { score };
             }
         }
 
