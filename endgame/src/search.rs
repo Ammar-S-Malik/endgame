@@ -527,17 +527,18 @@ impl Searcher {
         let mut tt_score: i32 = 0;
         let mut tt_depth: i32 = -1;
         let mut tt_flag: u8 = FLAG_UPPER;
+        let mut tt_hit = false;
         if let Some(e) = self.tt.probe(b.hash) {
+            tt_hit = true;
             tt_move = Move(e.mv);
             tt_score = score_from_tt(e.score as i32, ply);
             tt_depth = e.depth as i32;
             tt_flag = e.flag;
-            if ply > 0 && !is_pv && excl == Move::NONE && e.depth as i32 >= depth {
-                let s = score_from_tt(e.score as i32, ply);
-                match e.flag {
-                    FLAG_EXACT => return s,
-                    FLAG_LOWER if s >= beta => return s,
-                    FLAG_UPPER if s <= alpha => return s,
+            if ply > 0 && !is_pv && excl == Move::NONE && tt_depth >= depth {
+                match tt_flag {
+                    FLAG_EXACT => return tt_score,
+                    FLAG_LOWER if tt_score >= beta => return tt_score,
+                    FLAG_UPPER if tt_score <= alpha => return tt_score,
                     _ => {}
                 }
             }
@@ -551,24 +552,42 @@ impl Searcher {
 
         let static_eval = if in_check { -INF } else { evaluate(b) };
         self.evals[ply] = static_eval;
-        // Is the position getting better for us compared with two plies ago?
-        let improving = self.opts.improving
-            && !in_check
-            && ply >= 2
-            && self.evals[ply - 2] > -INF
-            && static_eval > self.evals[ply - 2];
+        // A hash score with a suitable bound is a better estimate than the static eval.
+        let eval = if !in_check
+            && tt_hit
+            && tt_score.abs() < MATE_BOUND
+            && (tt_flag == FLAG_EXACT
+                || (tt_flag == FLAG_LOWER && tt_score > static_eval)
+                || (tt_flag == FLAG_UPPER && tt_score < static_eval))
+        {
+            tt_score
+        } else {
+            static_eval
+        };
+        // Is the position getting better for us compared with two plies ago (or four, if we
+        // were in check two plies ago)?
+        let improving = self.opts.improving && !in_check && {
+            let earlier = if ply >= 2 && self.evals[ply - 2] > -INF {
+                self.evals[ply - 2]
+            } else if ply >= 4 {
+                self.evals[ply - 4]
+            } else {
+                -INF
+            };
+            earlier > -INF && static_eval > earlier
+        };
 
-        // Reverse futility pruning: if the static eval is far above beta at shallow depth,
-        // the position is almost certainly good enough to cut off without searching.
+        // Reverse futility pruning: if the eval is far above beta at shallow depth, the
+        // position is almost certainly good enough to cut off without searching.
         let rfp_margin = self.params.rfp_margin * (depth - improving as i32);
         if !is_pv
             && !in_check
             && excl == Move::NONE
             && depth <= self.params.rfp_depth
             && beta.abs() < MATE_BOUND
-            && static_eval - rfp_margin >= beta
+            && eval - rfp_margin >= beta
         {
-            return static_eval - rfp_margin;
+            return eval - rfp_margin;
         }
 
         // Null-move pruning: if we pass and still beat beta, this node is very likely a cutoff.
@@ -579,7 +598,7 @@ impl Searcher {
             && ply > 0
             && beta < MATE_BOUND
             && b.has_non_pawn_material(b.side)
-            && static_eval >= beta
+            && eval >= beta
         {
             let r = 2 + (depth >= 6) as i32;
             self.prev[ply + 1] = NO_PREV;
@@ -616,7 +635,7 @@ impl Searcher {
             // late move pruning (very late quiet moves at low depth rarely matter).
             if !is_pv && !in_check && legal > 0 && m.is_quiet() && best > -MATE_BOUND {
                 if depth <= self.params.fut_depth
-                    && static_eval + self.params.fut_base + self.params.fut_margin * depth <= alpha
+                    && eval + self.params.fut_base + self.params.fut_margin * depth <= alpha
                 {
                     continue;
                 }
