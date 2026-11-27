@@ -61,6 +61,8 @@ pub const TUNABLES: &[Tunable] = &[
     Tunable { name: "SeMargin", default: 2, min: 1, max: 8 },
     Tunable { name: "LmrBase", default: 75, min: 0, max: 200 },
     Tunable { name: "LmrDiv", default: 225, min: 100, max: 500 },
+    Tunable { name: "SeeQuiet", default: 65, min: 10, max: 200 },
+    Tunable { name: "SeeNoisy", default: 86, min: 10, max: 250 },
     Tunable { name: "HistPrune", default: 2187, min: 256, max: 8192 },
     Tunable { name: "HistLmr", default: 7947, min: 2048, max: 32768 },
     Tunable { name: "NmpDiv", default: 206, min: 50, max: 500 },
@@ -85,6 +87,10 @@ pub struct Params {
     /// Late move reductions: base / 100 + ln(depth) * ln(move number) / (div / 100).
     pub lmr_base: i32,
     pub lmr_div: i32,
+    /// SEE pruning: skip quiet moves losing more than see_quiet * depth and captures losing
+    /// more than see_noisy * depth.
+    pub see_quiet: i32,
+    pub see_noisy: i32,
     /// History pruning: skip quiet moves whose history is below -hist_prune * depth.
     pub hist_prune: i32,
     /// Late move reductions shrink by one ply per hist_lmr of history.
@@ -107,6 +113,8 @@ impl Default for Params {
             se_margin: 0,
             lmr_base: 0,
             lmr_div: 0,
+            see_quiet: 0,
+            see_noisy: 0,
             hist_prune: 0,
             hist_lmr: 0,
             nmp_div: 0,
@@ -132,6 +140,8 @@ impl Params {
             "semargin" => &mut self.se_margin,
             "lmrbase" => &mut self.lmr_base,
             "lmrdiv" => &mut self.lmr_div,
+            "seequiet" => &mut self.see_quiet,
+            "seenoisy" => &mut self.see_noisy,
             "histprune" => &mut self.hist_prune,
             "histlmr" => &mut self.hist_lmr,
             "nmpdiv" => &mut self.nmp_div,
@@ -715,25 +725,36 @@ impl Searcher {
             let quiet = m.is_quiet();
             let hist = if quiet { self.quiet_history(us, m, moved, ply) } else { 0 };
 
-            // Shallow-depth pruning of quiet moves once we already have a legal move.
-            if !is_pv && !in_check && legal > 0 && quiet && best > -MATE_BOUND {
-                // Late move pruning: very late quiet moves at low depth rarely matter.
-                let lmp_limit = if self.opts.improving && !improving {
-                    (self.params.lmp_base + depth * depth) / 2
-                } else {
-                    self.params.lmp_base + depth * depth
-                };
-                if depth <= 4 && legal >= lmp_limit as usize {
-                    continue;
-                }
-                // Futility: the eval is too far below alpha for a quiet move to recover.
-                if depth <= self.params.fut_depth
-                    && eval + self.params.fut_base + self.params.fut_margin * depth <= alpha
-                {
-                    continue;
-                }
-                // History pruning: quiet moves that keep failing here.
-                if depth <= 4 && hist < -self.params.hist_prune * depth {
+            // Shallow-depth pruning once we already have a move that avoids being mated.
+            if ply > 0 && !in_check && legal > 0 && best > -MATE_BOUND {
+                if quiet {
+                    if !is_pv {
+                        // Late move pruning: very late quiet moves at low depth rarely matter.
+                        let lmp_limit = if self.opts.improving && !improving {
+                            (self.params.lmp_base + depth * depth) / 2
+                        } else {
+                            self.params.lmp_base + depth * depth
+                        };
+                        if depth <= 4 && legal >= lmp_limit as usize {
+                            continue;
+                        }
+                        // Futility: the eval is too far below alpha for a quiet move to recover.
+                        if depth <= self.params.fut_depth
+                            && eval + self.params.fut_base + self.params.fut_margin * depth <= alpha
+                        {
+                            continue;
+                        }
+                        // History pruning: quiet moves that keep failing here.
+                        if depth <= 4 && hist < -self.params.hist_prune * depth {
+                            continue;
+                        }
+                    }
+                    // SEE pruning: quiet moves that hang material.
+                    if depth <= 8 && !b.see_ge(m, -self.params.see_quiet * depth) {
+                        continue;
+                    }
+                } else if depth <= 6 && !b.see_ge(m, -self.params.see_noisy * depth) {
+                    // Captures that lose too much material on the exchange.
                     continue;
                 }
             }
