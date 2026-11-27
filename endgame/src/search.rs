@@ -20,6 +20,11 @@ const NO_PREV: usize = usize::MAX;
 /// Number of (piece, square) combinations: 12 piece codes * 64 squares.
 const PT_SQ: usize = 768;
 
+/// History tables saturate at +-HIST_MAX (the "gravity" update keeps them inside it).
+const HIST_MAX: i32 = 16_384;
+/// Most quiet moves remembered per node for history maluses.
+const MAX_TRIED: usize = 64;
+
 /// Search features that can be switched on and off through UCI check options (all on by
 /// default; each passed SPRT), so any of them can be tested against the baseline with the same
 /// binary: `python tools/sprt.py ENGINE ENGINE --old-opt Singular=false`.
@@ -28,7 +33,7 @@ pub struct Options {
     /// Track whether the static eval is rising compared with two plies ago and use that in
     /// reverse futility pruning, late move pruning and late move reductions.
     pub improving: bool,
-    /// Counter-move heuristic plus one-ply continuation history in quiet move ordering.
+    /// Counter-move heuristic plus continuation history in quiet move ordering.
     pub cont_hist: bool,
     /// Singular extensions: extend a hash move that is clearly better than all alternatives.
     pub singular: bool,
@@ -169,7 +174,8 @@ pub struct Searcher {
     aborted: bool,
     iter_depth: i32,
     killers: [[Move; 2]; MAX_PLY],
-    history: [[[i32; 64]; 64]; 2],
+    /// Quiet history `[side][from][to]`.
+    history: [[[i16; 64]; 64]; 2],
     pv: [[Move; MAX_PLY]; MAX_PLY],
     pv_len: [usize; MAX_PLY],
     pub opts: Options,
@@ -182,8 +188,9 @@ pub struct Searcher {
     excluded: [Move; MAX_PLY],
     /// Counter-move table indexed by the previous move's `piece * 64 + to`.
     counters: Vec<Move>,
-    /// Continuation history `[prev piece/to][piece/to]`, flattened.
-    cont: Vec<i32>,
+    /// Continuation history `[earlier piece/to][piece/to]`, flattened, shared by the 1-ply and
+    /// 2-ply lookups.
+    cont: Vec<i16>,
 }
 
 fn score_str(score: i32) -> String {
@@ -231,6 +238,19 @@ fn build_lmr(base: i32, div: i32) -> [[i32; 64]; 64] {
     t
 }
 
+/// History bonus for a move that caused (or malus for one that failed to cause) a cutoff.
+#[inline]
+fn stat_bonus(depth: i32) -> i32 {
+    (150 * depth - 100).clamp(0, 1600)
+}
+
+/// "Gravity" update: moves the entry towards +-HIST_MAX, more slowly the closer it is.
+#[inline]
+fn gravity(e: &mut i16, bonus: i32) {
+    let v = *e as i32;
+    *e = (v + bonus - v * bonus.abs() / HIST_MAX) as i16;
+}
+
 impl Searcher {
     pub fn set_hash_mb(&mut self, mb: usize) {
         self.tt.resize(mb);
@@ -266,8 +286,8 @@ impl Searcher {
     pub fn new_game(&mut self) {
         self.tt.clear();
         self.history = [[[0; 64]; 64]; 2];
-        self.cont.iter_mut().for_each(|x| *x = 0);
-        self.counters.iter_mut().for_each(|m| *m = Move::NONE);
+        self.cont.fill(0);
+        self.counters.fill(Move::NONE);
     }
 
     pub fn new(stop: Arc<AtomicBool>) -> Box<Searcher> {
@@ -308,16 +328,10 @@ impl Searcher {
         self.excluded = [Move::NONE; MAX_PLY];
         self.evals = [-INF; MAX_PLY];
         if self.opts.cont_hist {
-            for h in self.cont.iter_mut() {
-                *h /= 2;
-            }
+            self.cont.iter_mut().for_each(|h| *h /= 2);
         }
-        for side in self.history.iter_mut() {
-            for from in side.iter_mut() {
-                for h in from.iter_mut() {
-                    *h /= 2;
-                }
-            }
+        for h in self.history.iter_mut().flatten().flatten() {
+            *h /= 2;
         }
 
         let root_moves = legal_moves(b);
@@ -420,6 +434,44 @@ impl Searcher {
         false
     }
 
+    /// Combined quiet history (main + continuation) of a move by `piece` (a mailbox code).
+    #[inline]
+    fn quiet_history(&self, us: usize, m: Move, piece: usize, ply: usize) -> i32 {
+        let mut h = self.history[us][m.from()][m.to()] as i32;
+        if self.opts.cont_hist {
+            let cur = piece * 64 + m.to();
+            let p1 = self.prev[ply];
+            if p1 < PT_SQ {
+                h += self.cont[p1 * PT_SQ + cur] as i32;
+            }
+            if ply >= 1 {
+                let p2 = self.prev[ply - 1];
+                if p2 < PT_SQ {
+                    h += self.cont[p2 * PT_SQ + cur] as i32;
+                }
+            }
+        }
+        h
+    }
+
+    #[inline]
+    fn update_quiet(&mut self, us: usize, m: Move, piece: usize, ply: usize, bonus: i32) {
+        gravity(&mut self.history[us][m.from()][m.to()], bonus);
+        if self.opts.cont_hist {
+            let cur = piece * 64 + m.to();
+            let p1 = self.prev[ply];
+            if p1 < PT_SQ {
+                gravity(&mut self.cont[p1 * PT_SQ + cur], bonus);
+            }
+            if ply >= 1 {
+                let p2 = self.prev[ply - 1];
+                if p2 < PT_SQ {
+                    gravity(&mut self.cont[p2 * PT_SQ + cur], bonus);
+                }
+            }
+        }
+    }
+
     fn score_moves(&self, b: &Board, list: &mut MoveList, ply: usize, tt_move: Move) {
         let us = b.side;
         for i in 0..list.len {
@@ -449,19 +501,13 @@ impl Searcher {
                     80_000
                 } else if m == self.killers[ply][1] {
                     79_000
+                } else if self.opts.cont_hist
+                    && self.prev[ply] < PT_SQ
+                    && self.counters[self.prev[ply]] == m
+                {
+                    78_000
                 } else {
-                    let mut h = self.history[us][m.from()][m.to()];
-                    if self.opts.cont_hist {
-                        let prev = self.prev[ply];
-                        if prev < PT_SQ {
-                            if self.counters[prev] == m {
-                                h = 78_000;
-                            } else {
-                                h += self.cont[prev * PT_SQ + (b.mailbox[m.from()] as usize) * 64 + m.to()];
-                            }
-                        }
-                    }
-                    h
+                    self.quiet_history(us, m, b.mailbox[m.from()] as usize, ply)
                 };
             }
             list.scores[i] = s;
@@ -629,6 +675,9 @@ impl Searcher {
         let mut legal = 0;
         let mut best = -INF;
         let mut best_move = Move::NONE;
+        // Quiet moves searched without causing a cutoff, for history maluses: (move, moved piece).
+        let mut quiets: [(Move, usize); MAX_TRIED] = [(Move::NONE, 0); MAX_TRIED];
+        let mut n_quiets = 0;
 
         for i in 0..list.len {
             Self::pick_best(&mut list, i);
@@ -636,11 +685,13 @@ impl Searcher {
             if m == excl {
                 continue;
             }
+            let moved = b.mailbox[m.from()] as usize;
+            let quiet = m.is_quiet();
 
             // Shallow-depth pruning of quiet moves once we already have a legal move:
             // futility (the eval is too far below alpha for a quiet move to recover) and
             // late move pruning (very late quiet moves at low depth rarely matter).
-            if !is_pv && !in_check && legal > 0 && m.is_quiet() && best > -MATE_BOUND {
+            if !is_pv && !in_check && legal > 0 && quiet && best > -MATE_BOUND {
                 if depth <= self.params.fut_depth
                     && eval + self.params.fut_base + self.params.fut_margin * depth <= alpha
                 {
@@ -655,8 +706,6 @@ impl Searcher {
                     continue;
                 }
             }
-
-            let moved = b.mailbox[m.from()] as usize;
 
             // Singular extension: if the hash move is far better than every alternative
             // (all other moves fail low against a lowered bound in a reduced search), it is
@@ -701,7 +750,7 @@ impl Searcher {
                 // Late move reductions: quiet moves tried late in the ordering are probably
                 // bad, so search them shallower first and only look deeper if they surprise us.
                 let mut reduction = 0;
-                if depth >= 3 && legal >= 4 && m.is_quiet() && !in_check && !b.in_check() {
+                if depth >= 3 && legal >= 4 && quiet && !in_check && !b.in_check() {
                     reduction = self.lmr[(depth as usize).min(63)][legal.min(63)];
                     if is_pv {
                         reduction -= 1;
@@ -742,26 +791,29 @@ impl Searcher {
                     self.pv_len[ply] = n + 1;
 
                     if alpha >= beta {
-                        if m.is_quiet() {
+                        let bonus = stat_bonus(depth);
+                        if quiet {
                             if self.killers[ply][0] != m {
                                 self.killers[ply][1] = self.killers[ply][0];
                                 self.killers[ply][0] = m;
                             }
-                            let bonus = (depth * depth).min(400);
-                            let h = &mut self.history[us][m.from()][m.to()];
-                            *h += bonus - *h * bonus / 16384;
-                            if self.opts.cont_hist {
-                                let prev = self.prev[ply];
-                                if prev < PT_SQ {
-                                    self.counters[prev] = m;
-                                    let c = &mut self.cont[prev * PT_SQ + moved * 64 + m.to()];
-                                    *c += bonus - *c * bonus / 16384;
-                                }
+                            if self.opts.cont_hist && self.prev[ply] < PT_SQ {
+                                self.counters[self.prev[ply]] = m;
+                            }
+                            self.update_quiet(us, m, moved, ply, bonus);
+                            // The quiet moves tried before it failed here: make them less
+                            // attractive next time.
+                            for &(q, pc) in &quiets[..n_quiets] {
+                                self.update_quiet(us, q, pc, ply, -bonus);
                             }
                         }
                         break;
                     }
                 }
+            }
+            if quiet && n_quiets < MAX_TRIED {
+                quiets[n_quiets] = (m, moved);
+                n_quiets += 1;
             }
         }
 
