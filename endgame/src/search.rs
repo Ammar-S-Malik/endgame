@@ -59,16 +59,16 @@ pub struct Tunable {
 /// the evaluation and should be retuned when the network changes (see `tools/spsa.py`).
 /// Keep this list in the same order as the fields of `Params` and `Params::slot`.
 pub const TUNABLES: &[Tunable] = &[
-    Tunable { name: "RfpMargin", default: 80, min: 20, max: 250 },
+    Tunable { name: "RfpMargin", default: 79, min: 20, max: 250 },
     Tunable { name: "RfpDepth", default: 6, min: 2, max: 12 },
-    Tunable { name: "FutBase", default: 100, min: 0, max: 300 },
-    Tunable { name: "FutMargin", default: 90, min: 20, max: 250 },
+    Tunable { name: "FutBase", default: 105, min: 0, max: 300 },
+    Tunable { name: "FutMargin", default: 94, min: 20, max: 250 },
     Tunable { name: "FutDepth", default: 5, min: 1, max: 10 },
-    Tunable { name: "LmpBase", default: 3, min: 1, max: 12 },
-    Tunable { name: "AspDelta", default: 25, min: 5, max: 100 },
+    Tunable { name: "LmpBase", default: 4, min: 1, max: 12 },
+    Tunable { name: "AspDelta", default: 24, min: 5, max: 100 },
     Tunable { name: "SeMargin", default: 2, min: 1, max: 8 },
-    Tunable { name: "LmrBase", default: 75, min: 0, max: 200 },
-    Tunable { name: "LmrDiv", default: 225, min: 100, max: 500 },
+    Tunable { name: "LmrBase", default: 77, min: 0, max: 200 },
+    Tunable { name: "LmrDiv", default: 228, min: 100, max: 500 },
     Tunable { name: "SeeQuiet", default: 65, min: 10, max: 200 },
     Tunable { name: "SeeNoisy", default: 86, min: 10, max: 250 },
     Tunable { name: "HistPrune", default: 2187, min: 256, max: 8192 },
