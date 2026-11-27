@@ -163,7 +163,8 @@ impl Params {
 #[derive(Clone, Copy)]
 pub struct Limits {
     pub depth: i32,
-    /// Don't start another iteration once about half of this has elapsed. `u64::MAX` = no limit.
+    /// Time budget for the move: no new iteration is started once a fraction of it (scaled by
+    /// how settled the best move is) has elapsed. `u64::MAX` = no limit.
     pub soft_ms: u64,
     /// Abort the search at this point. `u64::MAX` = no limit.
     pub hard_ms: u64,
@@ -227,6 +228,8 @@ pub struct Searcher {
     /// pieces. Values are fixed point (CORR_GRAIN = 1 cp).
     corr_pawn: Vec<i32>,
     corr_np: [Vec<i32>; 2],
+    /// Nodes spent below each root move (`from * 64 + to`) in the current search.
+    root_nodes: Vec<u64>,
 }
 
 fn score_str(score: i32) -> String {
@@ -392,6 +395,7 @@ impl Searcher {
             cont: vec![0; PT_SQ * PT_SQ],
             corr_pawn: vec![0; 2 * CORR_SIZE],
             corr_np: [vec![0; 2 * CORR_SIZE], vec![0; 2 * CORR_SIZE]],
+            root_nodes: vec![0; 64 * 64],
         })
     }
 
@@ -406,6 +410,7 @@ impl Searcher {
         self.prev = [NO_PREV; MAX_PLY];
         self.excluded = [Move::NONE; MAX_PLY];
         self.evals = [-INF; MAX_PLY];
+        self.root_nodes.fill(0);
         if self.opts.cont_hist {
             self.cont.iter_mut().for_each(|h| *h /= 2);
         }
@@ -426,6 +431,8 @@ impl Searcher {
             return result;
         }
 
+        // How many iterations in a row the best move has stayed the same.
+        let mut stability = 0usize;
         let max_depth = limits.depth.min(MAX_PLY as i32 - 2);
         for depth in 1..=max_depth {
             self.iter_depth = depth;
@@ -461,7 +468,9 @@ impl Searcher {
                 break;
             }
             if self.pv_len[0] > 0 {
-                result.best = self.pv[0][0];
+                let best = self.pv[0][0];
+                stability = if best == result.best { stability + 1 } else { 0 };
+                result.best = best;
             }
             result.score = score;
             result.depth = depth;
@@ -481,8 +490,19 @@ impl Searcher {
                     pv.join(" ")
                 );
             }
-            if limits.soft_ms != u64::MAX && elapsed * 2 >= limits.soft_ms {
-                break;
+            if limits.soft_ms != u64::MAX {
+                // Spend less time when the best move is stable and took most of the effort,
+                // more when it keeps changing or the alternatives were hard to refute.
+                let mut scale = 0.5;
+                if depth >= 6 {
+                    let best_nodes = self.root_nodes[result.best.0 as usize & 4095] as f64;
+                    let frac = best_nodes / self.nodes.max(1) as f64;
+                    const STAB: [f64; 5] = [2.2, 1.4, 1.1, 0.9, 0.8];
+                    scale *= (1.5 - frac) * 1.35 * STAB[stability.min(4)];
+                }
+                if elapsed as f64 >= limits.soft_ms as f64 * scale {
+                    break;
+                }
             }
             if self.nodes >= limits.soft_nodes {
                 break;
@@ -865,6 +885,7 @@ impl Searcher {
             }
             legal += 1;
             self.prev[ply + 1] = moved * 64 + m.to();
+            let nodes_before = self.nodes;
 
             // Principal variation search: the first move gets the full window; later
             // moves get a null window and are only re-searched if they beat alpha.
@@ -903,6 +924,9 @@ impl Searcher {
             b.undo_move();
             if self.aborted {
                 return 0;
+            }
+            if ply == 0 {
+                self.root_nodes[m.0 as usize & 4095] += self.nodes - nodes_before;
             }
 
             if score > best {
