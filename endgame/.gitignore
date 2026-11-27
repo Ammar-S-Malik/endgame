@@ -23,3 +23,10 @@ net_kb*.nnue
 
 # Python bytecode
 __pycache__/
+
+# more training data, match logs and the Stockfish download
+round*.txt
+round*.txt.bin
+*_vs_*.txt
+spsa.log
+/stockfish

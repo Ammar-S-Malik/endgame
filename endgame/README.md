@@ -17,7 +17,8 @@ cargo test --release                # correctness tests
 ```
 
 UCI options: `Hash` (MB), `UseNNUE` (default true; false uses the handcrafted evaluation),
-`EvalFile` (load a different network file).
+`EvalFile` (load a different network file), the search switches `Improving`, `ContHist` and
+`Singular`, and the tunable search constants (`RfpMargin`, `FutBase`, ... see below).
 
 ## What's implemented
 
@@ -25,18 +26,28 @@ UCI options: `Hash` (MB), `UseNNUE` (default true; false uses the handcrafted ev
 - **Move generation:** full legal chess (castling, en passant, promotions), verified with
   perft against six standard reference positions (up to ~4.9M nodes)
 - **Search:** iterative deepening, negamax alpha-beta with principal variation search,
-  aspiration windows, quiescence search with static-exchange (SEE) pruning, null-move pruning,
-  late move reductions, reverse futility / futility / late-move pruning, internal iterative
-  reduction, check extensions, repetition and 50-move draw detection
+  aspiration windows, mate distance pruning, quiescence search (hash table probes, check
+  evasions, SEE and delta pruning), adaptive null-move pruning, late move reductions adjusted
+  by history, reverse futility / futility / late-move / history / SEE pruning, internal
+  iterative reduction, check and singular extensions, repetition and 50-move draw detection
+- **Eval correction:** pawn-structure and non-pawn correction histories adjust the static
+  eval towards what the search found; hash-table scores refine it further for pruning
+- **Time management:** the time budget shrinks when the best move is stable and took most of
+  the nodes, and grows when it keeps changing
 - **Transposition table:** Zobrist-keyed hash table (configurable via the UCI `Hash` option)
   with exact/lower/upper bounds, mate-score adjustment and best-move ordering
-- **Move ordering:** hash move, SEE-sorted captures (MVV-LVA), killer moves, history heuristic
-- **Evaluation (NNUE):** an (768 x 8 king buckets) -> 64 (x2 perspectives) -> 1 network with
-  clipped ReLU, 8 output heads chosen by piece count, and integer (i16) inference. The hidden
-  layer is updated incrementally in make/undo (and rebuilt when a king changes bucket). The
-  network is embedded in the binary (`net/endgame-v2.nnue`). A handcrafted evaluation (material +
+- **Move ordering:** hash move, SEE-sorted captures (MVV + capture history), killer moves,
+  counter moves, quiet history plus 1- and 2-ply continuation history, with maluses for moves
+  that failed to cut off
+- **Evaluation (NNUE):** an (768 x 8 king buckets) -> 256 (x2 perspectives) -> 1 network with
+  squared clipped ReLU (SCReLU), horizontally mirrored king buckets, 8 output heads chosen by
+  piece count, and integer (i16) inference. Older clipped-ReLU / unmirrored networks still load.
+  The hidden layer is updated incrementally in make/undo in a single fused pass, and when a king
+  changes bucket it is rebuilt through a refresh cache that only re-applies the pieces that
+  changed since that bucket was last used. The
+  network is embedded in the binary (`net/endgame-v3.nnue`). A handcrafted evaluation (material +
   piece-square tables, tapered king) remains as a fallback.
-- **UCI:** `position`, `go` (depth / movetime / wtime+btime+inc / infinite), `stop`, time management
+- **UCI:** `position`, `go` (depth / nodes / movetime / wtime+btime+inc / infinite), `stop`, time management
 
 ## Training your own network
 
@@ -44,20 +55,37 @@ Training has two parts. Data generation is part of the engine's code and has no 
 The trainer is a separate tool that runs on a GPU.
 
 ```sh
-# 1. Self-play data: fixed-depth games, one "fen;score;result" line per quiet position
-./target/release/datagen --games 40000 --depth 6 --threads 2 --net net/endgame-v1.nnue --out data
+# 1. Self-play data: node-limited games, one "fen;score;result" line per quiet position
+./target/release/datagen --games 100000 --nodes 5000 --threads 2 --net net/endgame-v3.nnue --out round1
 # 2. Train on the GPU (separate tool, see below) and export
-python trainer/train.py --data "data.*.txt" --out net.nnue --hidden 64
+python trainer/train.py --data "round1.*.txt" --out net.nnue --hidden 256
 # 3. Try it
 #    setoption name EvalFile value net.nnue
 ```
 
-`datagen --net` plays the games with a given network, so each round of data can come from the
-previous network; without `--net` it uses the handcrafted evaluation. To ship a new network,
-replace `net/endgame-v1.nnue` and rebuild.
+`datagen --nodes N` stops each search once N nodes have been searched (an iteration still
+running at 8N is aborted); `--depth D` searches to a fixed depth instead. Node limits search
+deeper in simple positions and keep each move's cost steady, which makes better labels than a
+shallow fixed depth. `datagen --net` plays the games with a given network, so each round of data
+can come from the previous network; without `--net` it uses the handcrafted evaluation.
 
-`--hidden` must equal `H` in `src/nnue.rs` (currently 64). To move to a larger network, train it
-with the new size, then change `H`, replace `net/endgame-v1.nnue` with the new file and rebuild.
+`--hidden` must equal `H` in `src/nnue.rs` (currently 256). To ship a new network, replace
+`net/endgame-v3.nnue` with it and rebuild. To change the network size, change `H`, retrain with
+the new `--hidden` and replace the file; `python tools/resize_net.py OLD NEW --hidden N` widens an
+existing network with zero units (same evaluation) as a placeholder so the engine builds before
+the new network is trained. The current `net/endgame-v3.nnue` is such a placeholder, made from
+the 64-unit `net/endgame-v2.nnue`, until a 256-unit network has been trained.
+
+### Training rounds
+
+A reasonable loop, each step checked with `tools/sprt.py` before moving on:
+
+1. Generate data with the current best network: `datagen --nodes 5000 --net BEST` (aim for
+   50-100M+ positions in total; more is better for a 256-unit network).
+2. Train from scratch (no `--init`) with `--hidden 256` on the new data plus earlier rounds.
+   Try a couple of `--lambda` values (e.g. 0.5, 0.75 and 1.0) and keep the best:
+   `python tools/sprt.py ENGINE ENGINE --new-opt EvalFile=net_l05.nnue --old-opt EvalFile=net_l075.nnue`.
+3. Make the winner `net/endgame-v3.nnue`, rebuild, retune the search (below), repeat.
 
 ### The GPU trainer (separate tool)
 
@@ -124,17 +152,27 @@ Overall, the current build beats the version from before these changes (transpos
 incremental eval, no reductions or pruning, handcrafted evaluation) by about +182 Elo
 (+143 to +225, 300 games). Elo gains do not add up exactly, which is why this is below the sum.
 
-The network was trained on 3.28 million positions from 40,000 self-play games at depth 6
+The first network (v1, 64 hidden units, used for the NNUE rows above) was trained on 3.28 million positions from 40,000 self-play games at depth 6
 (about 45 minutes of generation, 92 seconds of training). More data, a larger network and
 repeated rounds of self-play training are the obvious ways to make it stronger.
 
-## Network format v2, search options and builds
+## Network format, search options and builds
 
-- Network files are now format v2 (magic `ENN2`). Old v1 files (`ENNU`) are converted with
-  `python tools/convert_net.py old.nnue new.nnue`, which keeps the evaluation identical;
-  `trainer/train.py --init` also accepts a v1 file. `datagen --net` and `EvalFile` need v2 files.
+- Network files are format v3 (magic `ENN3`): the v2 layout plus a flags field saying whether
+  the network uses SCReLU and mirrored king buckets. The engine also reads v2 files (`ENN2`,
+  clipped ReLU, unmirrored). `trainer/train.py` writes v3 and by default trains SCReLU with
+  mirrored buckets; `--activation crelu --layout plain` trains the old design. Old v1 files
+  (`ENNU`) are converted with `python tools/convert_net.py old.nnue new.nnue`.
+- The trainer's validation set is a random sample of all the data (fixed by `--seed`), so the
+  validation loss of different runs on the same data can be compared.
 - The CPU trainer (`src/bin/trainer.rs`) only supports the v1 layout and was moved to
   `tools/legacy/trainer.rs.old`; use `trainer/train.py`.
+- Tunable search constants, exposed as UCI spin options and listed in `TUNABLES` in
+  `src/search.rs`: `RfpMargin`, `RfpDepth`, `FutBase`, `FutMargin`, `FutDepth`, `LmpBase`,
+  `AspDelta`, `SeMargin`, `LmrBase`, `LmrDiv`. The margins are in centipawns and were set while
+  the engine used its handcrafted evaluation, so retune them for each new network with
+  `python tools/spsa.py ENGINE --iterations 3000`, confirm the result with the `sprt.py`
+  command it prints, then copy the values into `TUNABLES` as the new defaults.
 - Search features switchable through UCI options, all on by default (each passed SPRT): `Improving`, `ContHist`
   (counter-move + continuation history) and `Singular` (singular extensions). Test against the
   baseline with the same binary, e.g. `python tools/sprt.py ENGINE ENGINE --old-opt Singular=false`.
