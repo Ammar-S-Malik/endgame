@@ -484,7 +484,7 @@ impl Searcher {
         b: &mut Board,
         mut depth: i32,
         mut alpha: i32,
-        beta: i32,
+        mut beta: i32,
         ply: usize,
         allow_null: bool,
     ) -> i32 {
@@ -495,8 +495,18 @@ impl Searcher {
         if self.check_abort() {
             return 0;
         }
-        if ply > 0 && (b.halfmove >= 100 || b.is_repetition()) {
-            return 0;
+        let is_pv = beta - alpha > 1;
+        if ply > 0 {
+            if b.halfmove >= 100 || b.is_repetition() {
+                return 0;
+            }
+            // Mate distance pruning: no line from here can beat a mate already found nearer
+            // the root.
+            alpha = alpha.max(-MATE + ply as i32);
+            beta = beta.min(MATE - ply as i32 - 1);
+            if alpha >= beta {
+                return alpha;
+            }
         }
         if ply >= MAX_PLY - 1 {
             return evaluate(b);
@@ -513,7 +523,6 @@ impl Searcher {
 
         // Transposition table: reuse earlier results for this position. We only cut off
         // in non-PV nodes (null window) so the principal variation stays intact.
-        let is_pv = beta - alpha > 1;
         let mut tt_move = Move::NONE;
         let mut tt_score: i32 = 0;
         let mut tt_depth: i32 = -1;
