@@ -1,8 +1,12 @@
 //! Self-play training-data generator for the NNUE trainer.
 //!
-//! usage: datagen --games N --depth D --seed S --threads T --out PREFIX [--net FILE]
+//! usage: datagen --games N (--depth D | --nodes N) --seed S --threads T --out PREFIX [--net FILE]
 //!
-//! Each game starts with a few random moves, then both sides play fixed-depth searches.
+//! Each game starts with a few random moves, then both sides play fixed-depth searches
+//! (`--depth`) or node-limited searches (`--nodes`: iterative deepening stops once that many
+//! nodes have been searched, and an iteration still running at 8x that is aborted). Node limits
+//! give deeper searches in simple positions and keep the time per move steady, which usually
+//! makes better training data than a fixed depth. With both options, `--depth` caps the depth.
 //! Every quiet, non-check position is recorded as one line:
 //!     <fen>;<search score in centipawns, White's point of view>;<result: 1, 0.5 or 0, White's POV>
 //! One output file per thread: PREFIX.<thread>.txt
@@ -36,7 +40,7 @@ impl Rng {
 }
 
 /// Plays one game; returns (positions as (fen, white-POV score), result for White).
-fn play_game(searcher: &mut Searcher, rng: &mut Rng, depth: i32) -> Option<(Vec<(String, i32)>, f64)> {
+fn play_game(searcher: &mut Searcher, rng: &mut Rng, limits: &Limits) -> Option<(Vec<(String, i32)>, f64)> {
     let mut board = Board::startpos();
     for _ in 0..OPENING_PLIES {
         let moves = legal_moves(&mut board);
@@ -72,7 +76,6 @@ fn play_game(searcher: &mut Searcher, rng: &mut Rng, depth: i32) -> Option<(Vec<
     let mut positions: Vec<(String, i32)> = Vec::new();
     let mut streak = 0usize;
     let mut streak_sign = 0i32;
-    let limits = Limits::fixed_depth(depth);
     let result: f64;
     let mut ply = 0;
     loop {
@@ -89,7 +92,7 @@ fn play_game(searcher: &mut Searcher, rng: &mut Rng, depth: i32) -> Option<(Vec<
             result = 0.5;
             break;
         }
-        let r = searcher.search(&mut board, &limits, false);
+        let r = searcher.search(&mut board, limits, false);
         let white_score = if board.side == 0 { r.score } else { -r.score };
 
         // Record only quiet positions (not in check, best move not a capture or promotion).
@@ -119,7 +122,8 @@ fn play_game(searcher: &mut Searcher, rng: &mut Rng, depth: i32) -> Option<(Vec<
 
 fn main() {
     let mut games = 1000usize;
-    let mut depth = 5i32;
+    let mut depth: Option<i32> = None;
+    let mut nodes: Option<u64> = None;
     let mut seed = 1u64;
     let mut threads = 2usize;
     let mut out = String::from("data");
@@ -130,7 +134,8 @@ fn main() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
         match args[i].as_str() {
             "--games" => games = v.parse().expect("--games"),
-            "--depth" => depth = v.parse().expect("--depth"),
+            "--depth" => depth = Some(v.parse().expect("--depth")),
+            "--nodes" => nodes = Some(v.parse().expect("--nodes")),
             "--seed" => seed = v.parse().expect("--seed"),
             "--threads" => threads = v.parse().expect("--threads"),
             "--out" => out = v,
@@ -143,6 +148,21 @@ fn main() {
         endgame::nnue::load_file(path).expect("could not load network");
         eprintln!("using network {path}");
     }
+    let limits = match (nodes, depth) {
+        (Some(n), d) => {
+            let mut l = Limits::nodes(n, n.saturating_mul(8));
+            if let Some(d) = d {
+                l.depth = d;
+            }
+            eprintln!("searching {n} nodes per move (soft limit){}", d.map(|d| format!(", depth <= {d}")).unwrap_or_default());
+            l
+        }
+        (None, d) => {
+            let d = d.unwrap_or(5);
+            eprintln!("searching to depth {d}");
+            Limits::fixed_depth(d)
+        }
+    };
 
     let counter = Arc::new(AtomicUsize::new(0));
     let positions_total = Arc::new(AtomicUsize::new(0));
@@ -163,7 +183,7 @@ fn main() {
                         break;
                     }
                     searcher.new_game();
-                    if let Some((positions, result)) = play_game(&mut searcher, &mut rng, depth) {
+                    if let Some((positions, result)) = play_game(&mut searcher, &mut rng, &limits) {
                         for (fen, score) in &positions {
                             writeln!(w, "{fen};{score};{result}").unwrap();
                         }

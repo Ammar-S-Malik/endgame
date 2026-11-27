@@ -149,3 +149,13 @@ fn avoids_stalemating_when_winning() {
     let black_moves = legal_moves(&mut board).len();
     assert!(black_moves > 0 || board.in_check(), "engine stalemated the opponent with {mv}");
 }
+
+#[test]
+fn node_limit_stops_the_search() {
+    let mut board = Board::startpos();
+    let mut searcher = Searcher::new(Arc::new(AtomicBool::new(false)));
+    let result = searcher.search(&mut board, &Limits::nodes(5_000, 40_000), false);
+    assert!(result.depth >= 2, "searched at least a couple of plies");
+    // The hard limit is checked every 2048 nodes.
+    assert!(result.nodes <= 40_000 + 2048, "searched {} nodes", result.nodes);
+}

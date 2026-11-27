@@ -55,6 +55,7 @@ fn handle_go(tokens: &[&str], board: &mut Board, searcher: &mut Searcher) {
     let mut depth = 64;
     let (mut wtime, mut btime, mut winc, mut binc) = (None, None, None, None);
     let (mut movetime, mut movestogo): (Option<u64>, Option<u64>) = (None, None);
+    let mut nodes: Option<u64> = None;
 
     let mut i = 0;
     while i < tokens.len() {
@@ -67,6 +68,7 @@ fn handle_go(tokens: &[&str], board: &mut Board, searcher: &mut Searcher) {
             "binc" => binc = value.map(|v| v.max(0) as u64),
             "movetime" => movetime = value.map(|v| v.max(1) as u64),
             "movestogo" => movestogo = value.map(|v| v.max(1) as u64),
+            "nodes" => nodes = value.map(|v| v.max(1) as u64),
             _ => {}
         }
         i += 1;
@@ -85,7 +87,9 @@ fn handle_go(tokens: &[&str], board: &mut Board, searcher: &mut Searcher) {
         (u64::MAX, u64::MAX)
     };
 
-    let limits = Limits { depth, soft_ms: soft, hard_ms: hard };
+    // `go nodes N`: stop after about N nodes (checked every 2048 nodes).
+    let hard_nodes = nodes.unwrap_or(u64::MAX);
+    let limits = Limits { depth, soft_ms: soft, hard_ms: hard, soft_nodes: hard_nodes, hard_nodes };
     let result = searcher.search(board, &limits, true);
     println!("bestmove {}", result.best.to_uci());
 }

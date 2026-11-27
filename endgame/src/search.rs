@@ -41,11 +41,21 @@ pub struct Limits {
     pub soft_ms: u64,
     /// Abort the search at this point. `u64::MAX` = no limit.
     pub hard_ms: u64,
+    /// Don't start another iteration once this many nodes have been searched. `u64::MAX` = no limit.
+    pub soft_nodes: u64,
+    /// Abort the search after about this many nodes. `u64::MAX` = no limit.
+    pub hard_nodes: u64,
 }
 
 impl Limits {
     pub fn fixed_depth(depth: i32) -> Limits {
-        Limits { depth, soft_ms: u64::MAX, hard_ms: u64::MAX }
+        Limits { depth, soft_ms: u64::MAX, hard_ms: u64::MAX, soft_nodes: u64::MAX, hard_nodes: u64::MAX }
+    }
+
+    /// A node-limited search (used by datagen): iterations stop once `soft` nodes have been
+    /// searched, and an iteration still running at `hard` nodes is aborted (its result discarded).
+    pub fn nodes(soft: u64, hard: u64) -> Limits {
+        Limits { depth: MAX_PLY as i32, soft_ms: u64::MAX, hard_ms: u64::MAX, soft_nodes: soft, hard_nodes: hard }
     }
 }
 
@@ -64,6 +74,7 @@ pub struct Searcher {
     nodes: u64,
     start: Instant,
     hard_ms: u64,
+    hard_nodes: u64,
     aborted: bool,
     iter_depth: i32,
     killers: [[Move; 2]; MAX_PLY],
@@ -160,6 +171,7 @@ impl Searcher {
             nodes: 0,
             start: Instant::now(),
             hard_ms: u64::MAX,
+            hard_nodes: u64::MAX,
             aborted: false,
             iter_depth: 0,
             killers: [[Move::NONE; 2]; MAX_PLY],
@@ -179,6 +191,7 @@ impl Searcher {
         self.nodes = 0;
         self.start = Instant::now();
         self.hard_ms = limits.hard_ms;
+        self.hard_nodes = limits.hard_nodes;
         self.aborted = false;
         self.tt.new_search();
         self.killers = [[Move::NONE; 2]; MAX_PLY];
@@ -268,6 +281,9 @@ impl Searcher {
             if limits.soft_ms != u64::MAX && elapsed * 2 >= limits.soft_ms {
                 break;
             }
+            if self.nodes >= limits.soft_nodes {
+                break;
+            }
             // A found mate in N plies is proven once we have searched N plies.
             if score >= MATE_BOUND && depth >= MATE - score {
                 break;
@@ -285,6 +301,7 @@ impl Searcher {
         // Depth 1 always completes so we always have a move to play.
         if self.iter_depth > 1 && (self.nodes & 2047) == 0 {
             if self.stop.load(Ordering::Relaxed)
+                || self.nodes >= self.hard_nodes
                 || self.start.elapsed().as_millis() as u64 >= self.hard_ms
             {
                 self.aborted = true;
