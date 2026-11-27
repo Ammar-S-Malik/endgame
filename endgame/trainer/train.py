@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""GPU trainer for Endgame's NNUE ((768 x 8 king buckets) -> H x2 -> 1 of 8 output heads, clipped ReLU).
+"""GPU trainer for Endgame's NNUE ((768 x 8 king buckets) -> H x2 -> 1 of 8 output heads).
+
+By default it trains the current design: squared clipped ReLU (SCReLU) and horizontally mirrored
+king buckets, written as a format v3 file. `--activation crelu --layout plain` trains the older
+design (what the engine's v2 networks use).
 
 This is a separate tool: the engine itself has no dependencies, this script needs
 PyTorch and NumPy (see requirements.txt). It reads the text files written by
@@ -13,6 +17,9 @@ The model, loss, optimiser and file format are the same as the CPU trainer in
 
     target = lambda * sigmoid(search score / 400) + (1 - lambda) * game result
     loss   = mean squared error between sigmoid(network output) and target
+
+The validation set is a random sample of all positions (fixed by --seed), so its loss is
+comparable between runs on the same data.
 
 everything from the side to move's point of view, Adam with cosine learning-rate decay.
 
@@ -39,9 +46,15 @@ OUT_BUCKETS = 8
 QA = 255
 QB = 64
 SCALE = 400
-MAGIC = b"ENN2"
-OLD_MAGIC = b"ENNU"  # the previous format: 768 inputs, one output head
-HEADER = 16
+MAGIC = b"ENN3"
+MAGIC_V2 = b"ENN2"  # same layout without the flags field (clipped ReLU, not mirrored)
+OLD_MAGIC = b"ENNU"  # the first format: 768 inputs, one output head
+HEADER = 20
+HEADER_V2 = 16
+FLAG_SCRELU = 1
+FLAG_MIRROR = 2
+# Largest |quantised output weight| of a SCReLU network (must match SCRELU_MAX_OUT_W in nnue.rs).
+SCRELU_MAX_OUT_W = 127
 
 PAD_CODE = 12  # "no piece" in a position record
 PAD_FEATURE = INPUTS  # extra all-zero feature row used for padding
@@ -173,15 +186,20 @@ def round_half_away(x):
 def quantise(params):
     """Float parameters -> the engine's integers.
 
-    params: ft_w [INPUTS,H], ft_b [H], out_w [OUT_BUCKETS,2H], out_b [OUT_BUCKETS].
+    params: ft_w [INPUTS,H], ft_b [H], out_w [OUT_BUCKETS,2H], out_b [OUT_BUCKETS], flags.
     """
     q16 = lambda v, sc: np.clip(round_half_away(np.asarray(v, dtype=np.float32) * np.float32(sc)), -32767, 32767).astype("<i2")
     out_b = round_half_away(np.asarray(params["out_b"], dtype=np.float32) * np.float32(QA * QB))
+    flags = params.get("flags", 0)
+    out_w = q16(params["out_w"], QB)
+    if flags & FLAG_SCRELU:
+        out_w = np.clip(out_w, -SCRELU_MAX_OUT_W, SCRELU_MAX_OUT_W).astype("<i2")
     return {
         "ft_w": q16(params["ft_w"], QA),
         "ft_b": q16(params["ft_b"], QA),
-        "out_w": q16(params["out_w"], QB),
+        "out_w": out_w,
         "out_b": np.clip(out_b, -(2**31), 2**31 - 1).astype("<i4"),
+        "flags": flags,
     }
 
 
@@ -191,7 +209,7 @@ def net_to_bytes(q):
     assert q["out_w"].shape == (OUT_BUCKETS, 2 * h) and q["out_b"].shape == (OUT_BUCKETS,)
     return (
         MAGIC
-        + struct.pack("<III", h, KING_BUCKETS, OUT_BUCKETS)
+        + struct.pack("<IIII", h, KING_BUCKETS, OUT_BUCKETS, q.get("flags", 0))
         + q["ft_w"].astype("<i2").tobytes()
         + q["ft_b"].astype("<i2").tobytes()
         + q["out_w"].astype("<i2").tobytes()
@@ -200,16 +218,21 @@ def net_to_bytes(q):
 
 
 def net_from_bytes(data):
-    """Read a v2 network file."""
-    if len(data) < HEADER or data[:4] != MAGIC:
-        raise ValueError("not an Endgame v2 NNUE file")
-    h, kb, ob = struct.unpack("<III", data[4:HEADER])
+    """Read a v3 (or v2) network file."""
+    if len(data) >= HEADER and data[:4] == MAGIC:
+        header = HEADER
+        flags = struct.unpack("<I", data[16:20])[0]
+    elif len(data) >= HEADER_V2 and data[:4] == MAGIC_V2:
+        header, flags = HEADER_V2, 0
+    else:
+        raise ValueError("not an Endgame v2/v3 NNUE file")
+    h, kb, ob = struct.unpack("<III", data[4:16])
     if kb != KING_BUCKETS or ob != OUT_BUCKETS:
         raise ValueError(f"network has {kb} king buckets and {ob} output buckets, expected {KING_BUCKETS} and {OUT_BUCKETS}")
-    expected = HEADER + 2 * (INPUTS * h + h + OUT_BUCKETS * 2 * h) + 4 * OUT_BUCKETS
+    expected = header + 2 * (INPUTS * h + h + OUT_BUCKETS * 2 * h) + 4 * OUT_BUCKETS
     if len(data) != expected:
         raise ValueError(f"bad file size {len(data)} (expected {expected} for {h} hidden units)")
-    pos = HEADER
+    pos = header
     ft_w = np.frombuffer(data, "<i2", INPUTS * h, pos).reshape(INPUTS, h)
     pos += 2 * INPUTS * h
     ft_b = np.frombuffer(data, "<i2", h, pos)
@@ -217,7 +240,7 @@ def net_from_bytes(data):
     out_w = np.frombuffer(data, "<i2", OUT_BUCKETS * 2 * h, pos).reshape(OUT_BUCKETS, 2 * h)
     pos += 2 * OUT_BUCKETS * 2 * h
     out_b = np.frombuffer(data, "<i4", OUT_BUCKETS, pos)
-    return {"ft_w": ft_w.copy(), "ft_b": ft_b.copy(), "out_w": out_w.copy(), "out_b": out_b.copy()}
+    return {"ft_w": ft_w.copy(), "ft_b": ft_b.copy(), "out_w": out_w.copy(), "out_b": out_b.copy(), "flags": flags}
 
 
 def old_net_from_bytes(data):
@@ -250,11 +273,12 @@ def expand_old(old):
         "ft_b": old["ft_b"].copy(),
         "out_w": np.tile(old["out_w"][None, :], (OUT_BUCKETS, 1)),
         "out_b": np.full(OUT_BUCKETS, old["out_b"], dtype="<i4"),
+        "flags": 0,
     }
 
 
 def net_from_any_bytes(data):
-    """Read a v2 network, or a v1 network expanded to v2."""
+    """Read a v3 or v2 network, or a v1 network expanded to the same layout."""
     if data[:4] == OLD_MAGIC:
         return expand_old(old_net_from_bytes(data))
     return net_from_bytes(data)
@@ -266,6 +290,7 @@ def dequantise(q):
         "ft_b": q["ft_b"].astype(np.float32) / QA,
         "out_w": q["out_w"].astype(np.float32) / QB,
         "out_b": q["out_b"].astype(np.float32) / (QA * QB),
+        "flags": q.get("flags", 0),
     }
 
 
@@ -273,17 +298,21 @@ def dequantise(q):
 # Features and the integer network in NumPy (used to check the exported file)
 # ---------------------------------------------------------------------------
 
-def king_bucket_np(perspective, ksq):
-    """King bucket (0..7) for a perspective whose own king stands on real-board square ksq.
+def king_layout_np(mirrored, perspective, ksq):
+    """(king bucket 0..7, flip 0 or 7) for a perspective whose own king stands on real-board ksq.
 
-    Same mapping as nnue::king_bucket: the square is seen from the perspective's side, rank
-    groups {0}, {1}, {2,3}, {4..7} times file halves {a-d}, {e-h}.
+    Same mapping as nnue::king_layout: the square is seen from the perspective's side, rank
+    groups {0}, {1}, {2,3}, {4..7}; not mirrored: times file halves {a-d}, {e-h}; mirrored: a
+    king on e-h flips the files (flip = 7), then times file pairs {a,b}, {c,d}.
     """
     rel = ksq if perspective == 0 else ksq ^ 56
     rank = rel // 8
     file = rel % 8
     rank_group = (rank > 0).astype(np.int64) + (rank > 1) + (rank > 3)
-    return rank_group * 2 + (file >= 4)
+    if mirrored:
+        flip = (file >= 4).astype(np.int64) * 7
+        return rank_group * 2 + ((file ^ flip) >= 2), flip
+    return rank_group * 2 + (file >= 4), np.zeros_like(file)
 
 
 def king_squares_np(code, sq):
@@ -301,21 +330,23 @@ def output_bucket_np(code):
     return np.minimum(np.maximum(n - 2, 0) // 4, OUT_BUCKETS - 1)
 
 
-def features_np(code, sq, stm):
+def features_np(code, sq, stm, mirrored):
     """Feature indices [N,32] for the side to move ("us") and the other side ("them").
 
-    Same mapping as nnue::feature: White's perspective is bucket*768 + code*64 + sq; Black's
-    swaps the piece colours and mirrors the board vertically. The bucket comes from that
-    perspective's own king. Padding maps to PAD_FEATURE.
+    Same mapping as nnue::feature: White's perspective is bucket*768 + code*64 + (sq ^ flip);
+    Black's swaps the piece colours and mirrors the board vertically. Bucket and flip come from
+    that perspective's own king. Padding maps to PAD_FEATURE.
     """
     wk, bk = king_squares_np(code, sq)
     code = code.astype(np.int64)
     sq = sq.astype(np.int64)
     pad = code == PAD_CODE
-    wb = king_bucket_np(0, wk)[:, None] * BUCKET_INPUTS
-    bb = king_bucket_np(1, bk)[:, None] * BUCKET_INPUTS
-    white = np.where(pad, PAD_FEATURE, wb + code * 64 + sq)
-    black = np.where(pad, PAD_FEATURE, bb + ((code + 6) % 12) * 64 + (sq ^ 56))
+    wb, wflip = king_layout_np(mirrored, 0, wk)
+    bb, bflip = king_layout_np(mirrored, 1, bk)
+    wb, wflip = wb[:, None] * BUCKET_INPUTS, wflip[:, None]
+    bb, bflip = bb[:, None] * BUCKET_INPUTS, bflip[:, None]
+    white = np.where(pad, PAD_FEATURE, wb + code * 64 + (sq ^ wflip))
+    black = np.where(pad, PAD_FEATURE, bb + ((code + 6) % 12) * 64 + (sq ^ 56 ^ bflip))
     white_to_move = (stm == 0)[:, None]
     return np.where(white_to_move, white, black), np.where(white_to_move, black, white)
 
@@ -329,23 +360,30 @@ def targets_np(rec, lam):
     return lam / (1 + np.exp(-s / SCALE)) + (1 - lam) * r
 
 
+def trunc_div(a, b):
+    """Integer division truncating toward zero, like Rust's `/`."""
+    return np.sign(a) * (np.abs(a) // b)
+
+
 def integer_eval_np(q, rec):
     """Centipawn evaluation exactly as the engine computes it. Returns (cp, largest |accumulator|)."""
     h = q["ft_b"].shape[0]
+    flags = q.get("flags", 0)
     table = np.vstack([q["ft_w"].astype(np.int64), np.zeros((1, h), np.int64)])
-    us, them = features_np(rec["code"], rec["sq"], rec["stm"])
+    us, them = features_np(rec["code"], rec["sq"], rec["stm"], bool(flags & FLAG_MIRROR))
     acc_us = table[us].sum(1) + q["ft_b"].astype(np.int64)
     acc_them = table[them].sum(1) + q["ft_b"].astype(np.int64)
     peak = int(max(np.abs(acc_us).max(), np.abs(acc_them).max()))
     bucket = output_bucket_np(rec["code"])
     w = q["out_w"].astype(np.int64)[bucket]  # [N, 2H]
-    total = (
-        q["out_b"].astype(np.int64)[bucket]
-        + (np.clip(acc_us, 0, QA) * w[:, :h]).sum(1)
-        + (np.clip(acc_them, 0, QA) * w[:, h:]).sum(1)
-    )
-    total = total * SCALE
-    cp = np.sign(total) * (np.abs(total) // (QA * QB))  # Rust integer division truncates toward zero
+    a_us, a_them = np.clip(acc_us, 0, QA), np.clip(acc_them, 0, QA)
+    out_b = q["out_b"].astype(np.int64)[bucket]
+    if flags & FLAG_SCRELU:
+        dot = (a_us * a_us * w[:, :h]).sum(1) + (a_them * a_them * w[:, h:]).sum(1)
+        total = trunc_div(dot, QA) + out_b
+    else:
+        total = out_b + (a_us * w[:, :h]).sum(1) + (a_them * w[:, h:]).sum(1)
+    cp = trunc_div(total * SCALE, QA * QB)
     return cp, peak
 
 
@@ -382,6 +420,10 @@ def train(args, data):
     torch.manual_seed(args.seed)
     h = args.hidden
     lam = args.lambda_
+    screlu = args.activation == "screlu"
+    mirrored = args.layout == "mirror"
+    flags = (FLAG_SCRELU if screlu else 0) | (FLAG_MIRROR if mirrored else 0)
+    print(f"activation {args.activation}, king buckets {'mirrored' if mirrored else 'plain'}")
 
     class Model(nn.Module):
         def __init__(self):
@@ -395,6 +437,8 @@ def train(args, data):
         def forward(self, us, them, ob):
             a = torch.clamp(self.ft(us) + self.ft_b, 0.0, 1.0)
             b = torch.clamp(self.ft(them) + self.ft_b, 0.0, 1.0)
+            if screlu:
+                a, b = a * a, b * b
             heads = self.out(torch.cat([a, b], dim=1))  # [N, OUT_BUCKETS]
             return heads.gather(1, ob.unsqueeze(1)).squeeze(1)
 
@@ -403,6 +447,8 @@ def train(args, data):
         if args.init:
             with open(args.init, "rb") as f:
                 p = dequantise(net_from_any_bytes(f.read()))
+            if p["flags"] != flags:
+                sys.exit(f"--init network has flags {p['flags']}, this run uses {flags} (--activation/--layout must match)")
             if p["ft_b"].shape[0] != h:
                 sys.exit(f"--init network has {p['ft_b'].shape[0]} hidden units, --hidden is {h}")
             model.ft.weight[:INPUTS] = torch.from_numpy(p["ft_w"]).to(device)
@@ -428,15 +474,22 @@ def train(args, data):
         wk = sq.gather(1, (code == 5).long().argmax(1, keepdim=True)).squeeze(1)
         bk = sq.gather(1, (code == 11).long().argmax(1, keepdim=True)).squeeze(1)
 
-        def bucket_of(rel):
+        def layout_of(rel):
+            """(bucket, flip) from a king square seen from its own side (see nnue::king_layout)."""
             rank = rel // 8
+            file = rel % 8
             rank_group = (rank > 0).long() + (rank > 1).long() + (rank > 3).long()
-            return rank_group * 2 + ((rel % 8) >= 4).long()
+            if mirrored:
+                flip = (file >= 4).long() * 7
+                return rank_group * 2 + ((file ^ flip) >= 2).long(), flip
+            return rank_group * 2 + (file >= 4).long(), torch.zeros_like(file)
 
-        wb = (bucket_of(wk) * BUCKET_INPUTS).unsqueeze(1)
-        bb = (bucket_of(bk ^ 56) * BUCKET_INPUTS).unsqueeze(1)
-        white = (wb + code * 64 + sq).masked_fill(pad, PAD_FEATURE)
-        black = (bb + ((code + 6) % 12) * 64 + (sq ^ 56)).masked_fill(pad, PAD_FEATURE)
+        wb, wflip = layout_of(wk)
+        bb, bflip = layout_of(bk ^ 56)
+        wb, wflip = (wb * BUCKET_INPUTS).unsqueeze(1), wflip.unsqueeze(1)
+        bb, bflip = (bb * BUCKET_INPUTS).unsqueeze(1), bflip.unsqueeze(1)
+        white = (wb + code * 64 + (sq ^ wflip)).masked_fill(pad, PAD_FEATURE)
+        black = (bb + ((code + 6) % 12) * 64 + (sq ^ 56 ^ bflip)).masked_fill(pad, PAD_FEATURE)
         pieces = (~pad).sum(1)
         ob = (((pieces - 2).clamp(min=0)) // 4).clamp(max=OUT_BUCKETS - 1)
         wtm = (stm == 0).unsqueeze(1)
@@ -451,8 +504,16 @@ def train(args, data):
     n = len(data)
     val_n = min(max(n // 50, 1), 100_000)
     train_n = n - val_n
-    val = data[train_n:]
-    print(f"{n} positions ({train_n} train, {val_n} validation)")
+    # A random validation sample (the same for every run with this --seed and data), so it
+    # represents all the data instead of the end of the last file.
+    split_rng = np.random.default_rng(args.seed)
+    val_idx = np.sort(split_rng.choice(n, size=val_n, replace=False))
+    in_train = np.ones(n, dtype=bool)
+    in_train[val_idx] = False
+    train_idx = np.flatnonzero(in_train).astype(np.int64)
+    del in_train
+    val = data[val_idx]
+    print(f"{n} positions ({train_n} train, {val_n} random validation)")
     if train_n < args.batch:
         sys.exit("not enough data for one batch")
 
@@ -483,11 +544,15 @@ def train(args, data):
             idx = order[i : i + args.batch]
             if len(idx) < args.batch // 2:
                 continue
-            us, them, ob, target = to_batch(data[np.sort(idx)])
+            us, them, ob, target = to_batch(data[np.sort(train_idx[idx])])
             loss = ((torch.sigmoid(model(us, them, ob)) - target) ** 2).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
+            if screlu:
+                # Keep the output weights inside what the engine's integer SCReLU allows.
+                with torch.no_grad():
+                    model.out.weight.clamp_(-SCRELU_MAX_OUT_W / QB, SCRELU_MAX_OUT_W / QB)
             loss_sum += loss.detach() * len(idx)
             seen += len(idx)
         print(
@@ -502,6 +567,7 @@ def train(args, data):
         "ft_b": model.ft_b.detach().cpu().numpy(),
         "out_w": model.out.weight.detach().cpu().numpy(),
         "out_b": model.out.bias.detach().cpu().numpy(),
+        "flags": flags,
     }
     return params, val, val_loss()
 
@@ -516,7 +582,11 @@ def main():
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--lambda", dest="lambda_", type=float, default=0.75, help="weight of the search score vs. the game result")
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--init", help="start from an existing network file (v2, or an old v1 file, which is expanded)")
+    ap.add_argument("--activation", choices=["screlu", "crelu"], default="screlu",
+                    help="hidden-layer activation: squared clipped ReLU (default) or clipped ReLU")
+    ap.add_argument("--layout", choices=["mirror", "plain"], default="mirror",
+                    help="king buckets: horizontally mirrored (default) or plain (the v2 layout)")
+    ap.add_argument("--init", help="start from an existing network file with the same --activation and --layout")
     ap.add_argument("--device", default="auto", help="auto, cuda or cpu")
     ap.add_argument("--workers", type=int, default=os.cpu_count() or 1, help="processes for the text-to-binary conversion")
     args = ap.parse_args()

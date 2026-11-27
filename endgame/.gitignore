@@ -20,3 +20,6 @@ net_kb*.nnue
 *.exe
 /backup_pre_upgrade
 /Claude outputs
+
+# Python bytecode
+__pycache__/
