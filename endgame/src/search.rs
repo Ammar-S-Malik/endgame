@@ -34,6 +34,92 @@ pub struct Options {
     pub singular: bool,
 }
 
+/// A tunable search constant, exposed as a UCI spin option (`name`, case-insensitive).
+pub struct Tunable {
+    pub name: &'static str,
+    pub default: i32,
+    pub min: i32,
+    pub max: i32,
+}
+
+/// Every tunable search constant. The margins are in centipawns, so they depend on the scale of
+/// the evaluation and should be retuned when the network changes (see `tools/spsa.py`).
+/// Keep this list in the same order as the fields of `Params` and `Params::slot`.
+pub const TUNABLES: &[Tunable] = &[
+    Tunable { name: "RfpMargin", default: 80, min: 20, max: 250 },
+    Tunable { name: "RfpDepth", default: 6, min: 2, max: 12 },
+    Tunable { name: "FutBase", default: 100, min: 0, max: 300 },
+    Tunable { name: "FutMargin", default: 90, min: 20, max: 250 },
+    Tunable { name: "FutDepth", default: 5, min: 1, max: 10 },
+    Tunable { name: "LmpBase", default: 3, min: 1, max: 12 },
+    Tunable { name: "AspDelta", default: 25, min: 5, max: 100 },
+    Tunable { name: "SeMargin", default: 2, min: 1, max: 8 },
+    Tunable { name: "LmrBase", default: 75, min: 0, max: 200 },
+    Tunable { name: "LmrDiv", default: 225, min: 100, max: 500 },
+];
+
+/// Current values of the tunable search constants (see `TUNABLES`).
+#[derive(Clone, Copy)]
+pub struct Params {
+    /// Reverse futility pruning: margin per ply of depth, and the deepest depth it applies at.
+    pub rfp_margin: i32,
+    pub rfp_depth: i32,
+    /// Futility pruning of quiet moves: eval + base + margin * depth <= alpha, up to fut_depth.
+    pub fut_base: i32,
+    pub fut_margin: i32,
+    pub fut_depth: i32,
+    /// Late move pruning: try at most lmp_base + depth^2 quiet moves (half when not improving).
+    pub lmp_base: i32,
+    /// Initial half-width of the aspiration window.
+    pub asp_delta: i32,
+    /// Singular extensions: the hash move must beat the others by se_margin * depth.
+    pub se_margin: i32,
+    /// Late move reductions: base / 100 + ln(depth) * ln(move number) / (div / 100).
+    pub lmr_base: i32,
+    pub lmr_div: i32,
+}
+
+impl Default for Params {
+    /// The default value of every tunable.
+    fn default() -> Params {
+        let mut p = Params {
+            rfp_margin: 0,
+            rfp_depth: 0,
+            fut_base: 0,
+            fut_margin: 0,
+            fut_depth: 0,
+            lmp_base: 0,
+            asp_delta: 0,
+            se_margin: 0,
+            lmr_base: 0,
+            lmr_div: 0,
+        };
+        for t in TUNABLES {
+            *p.slot(&t.name.to_lowercase()).expect("every tunable has a field") = t.default;
+        }
+        p
+    }
+}
+
+impl Params {
+    /// The field for a lowercase option name.
+    pub fn slot(&mut self, name: &str) -> Option<&mut i32> {
+        Some(match name {
+            "rfpmargin" => &mut self.rfp_margin,
+            "rfpdepth" => &mut self.rfp_depth,
+            "futbase" => &mut self.fut_base,
+            "futmargin" => &mut self.fut_margin,
+            "futdepth" => &mut self.fut_depth,
+            "lmpbase" => &mut self.lmp_base,
+            "aspdelta" => &mut self.asp_delta,
+            "semargin" => &mut self.se_margin,
+            "lmrbase" => &mut self.lmr_base,
+            "lmrdiv" => &mut self.lmr_div,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Limits {
     pub depth: i32,
@@ -82,6 +168,7 @@ pub struct Searcher {
     pv: [[Move; MAX_PLY]; MAX_PLY],
     pv_len: [usize; MAX_PLY],
     pub opts: Options,
+    pub params: Params,
     /// Static evaluation at each ply of the current line (-INF when in check).
     evals: [i32; MAX_PLY],
     /// `piece * 64 + to` of the move that led to each ply, or NO_PREV.
@@ -128,11 +215,12 @@ fn score_from_tt(s: i32, ply: usize) -> i32 {
     }
 }
 
-fn build_lmr() -> [[i32; 64]; 64] {
+fn build_lmr(base: i32, div: i32) -> [[i32; 64]; 64] {
+    let (base, div) = (base as f64 / 100.0, div.max(1) as f64 / 100.0);
     let mut t = [[0i32; 64]; 64];
     for d in 1..64 {
         for i in 1..64 {
-            t[d][i] = (0.75 + (d as f64).ln() * (i as f64).ln() / 2.25) as i32;
+            t[d][i] = (base + (d as f64).ln() * (i as f64).ln() / div) as i32;
         }
     }
     t
@@ -155,6 +243,20 @@ impl Searcher {
         true
     }
 
+    /// Set a tunable search constant by its lowercase UCI option name (clamped to its range).
+    /// Returns whether the name was recognised.
+    pub fn set_param(&mut self, name: &str, value: i32) -> bool {
+        let Some(t) = TUNABLES.iter().find(|t| t.name.to_lowercase() == name) else {
+            return false;
+        };
+        let value = value.clamp(t.min, t.max);
+        *self.params.slot(name).expect("every tunable has a field") = value;
+        if name == "lmrbase" || name == "lmrdiv" {
+            self.lmr = build_lmr(self.params.lmr_base, self.params.lmr_div);
+        }
+        true
+    }
+
     /// Forget everything learned about the previous game.
     pub fn new_game(&mut self) {
         self.tt.clear();
@@ -164,10 +266,11 @@ impl Searcher {
     }
 
     pub fn new(stop: Arc<AtomicBool>) -> Box<Searcher> {
+        let params = Params::default();
         Box::new(Searcher {
             stop,
             tt: TranspositionTable::new(16),
-            lmr: build_lmr(),
+            lmr: build_lmr(params.lmr_base, params.lmr_div),
             nodes: 0,
             start: Instant::now(),
             hard_ms: u64::MAX,
@@ -179,6 +282,7 @@ impl Searcher {
             pv: [[Move::NONE; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
             opts: Options { improving: true, cont_hist: true, singular: true },
+            params,
             evals: [-INF; MAX_PLY],
             prev: [NO_PREV; MAX_PLY],
             excluded: [Move::NONE; MAX_PLY],
@@ -229,7 +333,7 @@ impl Searcher {
             let score = if depth >= 5 {
                 // Aspiration window: search a narrow window around the last score and widen
                 // it only if the result falls outside.
-                let mut delta = 25;
+                let mut delta = self.params.asp_delta;
                 let mut alpha = (result.score - delta).max(-INF);
                 let mut beta = (result.score + delta).min(INF);
                 loop {
@@ -447,11 +551,11 @@ impl Searcher {
 
         // Reverse futility pruning: if the static eval is far above beta at shallow depth,
         // the position is almost certainly good enough to cut off without searching.
-        let rfp_margin = 80 * (depth - improving as i32);
+        let rfp_margin = self.params.rfp_margin * (depth - improving as i32);
         if !is_pv
             && !in_check
             && excl == Move::NONE
-            && depth <= 6
+            && depth <= self.params.rfp_depth
             && beta.abs() < MATE_BOUND
             && static_eval - rfp_margin >= beta
         {
@@ -502,13 +606,15 @@ impl Searcher {
             // futility (the eval is too far below alpha for a quiet move to recover) and
             // late move pruning (very late quiet moves at low depth rarely matter).
             if !is_pv && !in_check && legal > 0 && m.is_quiet() && best > -MATE_BOUND {
-                if depth <= 5 && static_eval + 100 + 90 * depth <= alpha {
+                if depth <= self.params.fut_depth
+                    && static_eval + self.params.fut_base + self.params.fut_margin * depth <= alpha
+                {
                     continue;
                 }
                 let lmp_limit = if self.opts.improving && !improving {
-                    (3 + depth * depth) / 2
+                    (self.params.lmp_base + depth * depth) / 2
                 } else {
-                    3 + depth * depth
+                    self.params.lmp_base + depth * depth
                 };
                 if depth <= 4 && legal >= lmp_limit as usize {
                     continue;
@@ -530,7 +636,7 @@ impl Searcher {
                 && tt_flag != FLAG_UPPER
                 && tt_score.abs() < MATE_BOUND
             {
-                let sbeta = tt_score - 2 * depth;
+                let sbeta = tt_score - self.params.se_margin * depth;
                 self.excluded[ply] = m;
                 let s = self.negamax(b, (depth - 1) / 2, sbeta - 1, sbeta, ply, false);
                 // The verification search shared this ply's principal-variation slot.

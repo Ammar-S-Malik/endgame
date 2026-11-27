@@ -230,6 +230,9 @@ pub fn run() {
                 println!("option name Improving type check default true");
                 println!("option name ContHist type check default true");
                 println!("option name Singular type check default true");
+                for t in crate::search::TUNABLES {
+                    println!("option name {} type spin default {} min {} max {}", t.name, t.default, t.min, t.max);
+                }
                 println!("uciok");
             }
             "isready" => println!("readyok"),
@@ -267,9 +270,13 @@ pub fn run() {
                         searcher.set_hash_mb(mb.clamp(1, 1024));
                     }
                 } else if lower.first().map(String::as_str) == Some("name") {
-                    // Search feature switches (Improving, ContHist, Singular): "name X value true".
+                    // Tunable constants ("name RfpMargin value 85") and search feature switches
+                    // (Improving, ContHist, Singular): "name X value true".
                     if let (Some(n), Some(v)) = (lower.get(1), lower.get(3)) {
-                        searcher.set_flag(n.as_str(), v.as_str() == "true" || v.as_str() == "1");
+                        let tuned = v.parse::<i32>().is_ok_and(|x| searcher.set_param(n.as_str(), x));
+                        if !tuned {
+                            searcher.set_flag(n.as_str(), v.as_str() == "true" || v.as_str() == "1");
+                        }
                     }
                 }
             }

@@ -151,6 +151,21 @@ fn avoids_stalemating_when_winning() {
 }
 
 #[test]
+fn tunable_defaults_and_ranges() {
+    use endgame::search::{Params, TUNABLES};
+    let mut p = Params::default();
+    for t in TUNABLES {
+        assert!(t.min <= t.default && t.default <= t.max, "{} default outside its range", t.name);
+        assert_eq!(*p.slot(&t.name.to_lowercase()).unwrap(), t.default, "{}", t.name);
+    }
+    let mut searcher = Searcher::new(Arc::new(AtomicBool::new(false)));
+    assert!(searcher.set_param("rfpmargin", 10_000));
+    assert_eq!(searcher.params.rfp_margin, 250, "values are clamped to the range");
+    assert!(searcher.set_param("lmrdiv", 300));
+    assert!(!searcher.set_param("nosuchoption", 1));
+}
+
+#[test]
 fn node_limit_stops_the_search() {
     let mut board = Board::startpos();
     let mut searcher = Searcher::new(Arc::new(AtomicBool::new(false)));
