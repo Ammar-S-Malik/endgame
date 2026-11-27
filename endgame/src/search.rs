@@ -22,6 +22,11 @@ const PT_SQ: usize = 768;
 
 /// History tables saturate at +-HIST_MAX (the "gravity" update keeps them inside it).
 const HIST_MAX: i32 = 16_384;
+/// Correction history: entries per table (power of two), fixed-point scale and limit.
+const CORR_SIZE: usize = 16_384;
+const CORR_BITS: u32 = 14;
+const CORR_GRAIN: i32 = 256;
+const CORR_MAX: i32 = CORR_GRAIN * 32;
 /// Most quiet / capture moves remembered per node for history maluses.
 const MAX_TRIED: usize = 64;
 
@@ -202,7 +207,7 @@ pub struct Searcher {
     pv_len: [usize; MAX_PLY],
     pub opts: Options,
     pub params: Params,
-    /// Static evaluation at each ply of the current line (-INF when in check).
+    /// Corrected static evaluation at each ply of the current line (-INF when in check).
     evals: [i32; MAX_PLY],
     /// `piece * 64 + to` of the move that led to each ply, or NO_PREV.
     prev: [usize; MAX_PLY],
@@ -213,6 +218,10 @@ pub struct Searcher {
     /// Continuation history `[earlier piece/to][piece/to]`, flattened, shared by the 1-ply and
     /// 2-ply lookups.
     cont: Vec<i16>,
+    /// Correction histories `[side to move][key]`: pawn structure, and each side's non-pawn
+    /// pieces. Values are fixed point (CORR_GRAIN = 1 cp).
+    corr_pawn: Vec<i32>,
+    corr_np: [Vec<i32>; 2],
 }
 
 fn score_str(score: i32) -> String {
@@ -273,6 +282,32 @@ fn gravity(e: &mut i16, bonus: i32) {
     *e = (v + bonus - v * bonus.abs() / HIST_MAX) as i16;
 }
 
+/// Index into a correction table from a set of bitboards (multiplicative hashing, top bits).
+#[inline]
+fn corr_index(key: u64) -> usize {
+    (key >> (64 - CORR_BITS)) as usize
+}
+
+#[inline]
+fn pawn_key(b: &Board) -> usize {
+    corr_index(
+        b.bb[WHITE][PAWN].wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ b.bb[BLACK][PAWN].wrapping_mul(0xC2B2_AE3D_27D4_EB4F).rotate_left(23),
+    )
+}
+
+#[inline]
+fn non_pawn_key(b: &Board, c: usize) -> usize {
+    let p = &b.bb[c];
+    corr_index(
+        p[KNIGHT].wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ p[BISHOP].wrapping_mul(0xC2B2_AE3D_27D4_EB4F).rotate_left(13)
+            ^ p[ROOK].wrapping_mul(0x1656_67B1_9E37_79F9).rotate_left(29)
+            ^ p[QUEEN].wrapping_mul(0xD6E8_FEB8_6659_FD93).rotate_left(41)
+            ^ p[KING].wrapping_mul(0xFF51_AFD7_ED55_8CCD).rotate_left(53),
+    )
+}
+
 /// Captured piece type of a capture.
 #[inline]
 fn victim(b: &Board, m: Move) -> usize {
@@ -321,6 +356,9 @@ impl Searcher {
         self.cap_hist.fill(0);
         self.cont.fill(0);
         self.counters.fill(Move::NONE);
+        self.corr_pawn.fill(0);
+        self.corr_np[0].fill(0);
+        self.corr_np[1].fill(0);
     }
 
     pub fn new(stop: Arc<AtomicBool>) -> Box<Searcher> {
@@ -347,6 +385,8 @@ impl Searcher {
             excluded: [Move::NONE; MAX_PLY],
             counters: vec![Move::NONE; PT_SQ],
             cont: vec![0; PT_SQ * PT_SQ],
+            corr_pawn: vec![0; 2 * CORR_SIZE],
+            corr_np: [vec![0; 2 * CORR_SIZE], vec![0; 2 * CORR_SIZE]],
         })
     }
 
@@ -467,6 +507,31 @@ impl Searcher {
             }
         }
         false
+    }
+
+    /// Static evaluation adjusted by the correction histories.
+    #[inline]
+    fn corrected_eval(&self, b: &Board, raw: i32) -> i32 {
+        let s = b.side * CORR_SIZE;
+        let c = self.corr_pawn[s + pawn_key(b)]
+            + (self.corr_np[WHITE][s + non_pawn_key(b, WHITE)]
+                + self.corr_np[BLACK][s + non_pawn_key(b, BLACK)])
+                / 2;
+        (raw + c / CORR_GRAIN).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+    }
+
+    /// Teach the correction histories that the search found `best` where the raw static
+    /// eval said `raw`.
+    fn update_correction(&mut self, b: &Board, raw: i32, best: i32, depth: i32) {
+        let s = b.side * CORR_SIZE;
+        let diff = ((best - raw) * CORR_GRAIN).clamp(-CORR_MAX, CORR_MAX);
+        let w = (depth + 1).min(16);
+        let upd = |e: &mut i32| {
+            *e = ((*e * (256 - w) + diff * w) / 256).clamp(-CORR_MAX, CORR_MAX);
+        };
+        upd(&mut self.corr_pawn[s + pawn_key(b)]);
+        upd(&mut self.corr_np[WHITE][s + non_pawn_key(b, WHITE)]);
+        upd(&mut self.corr_np[BLACK][s + non_pawn_key(b, BLACK)]);
     }
 
     /// Combined quiet history (main + continuation) of a move by `piece` (a mailbox code).
@@ -635,7 +700,8 @@ impl Searcher {
             depth -= 1;
         }
 
-        let static_eval = if in_check { -INF } else { evaluate(b) };
+        let raw_eval = if in_check { -INF } else { evaluate(b) };
+        let static_eval = if in_check { -INF } else { self.corrected_eval(b, raw_eval) };
         self.evals[ply] = static_eval;
         // A hash score with a suitable bound is a better estimate than the static eval.
         let eval = if !in_check
@@ -901,10 +967,21 @@ impl Searcher {
         } else {
             FLAG_UPPER
         };
-        // A fail-low node has no meaningful best move.
-        let store_move = if flag == FLAG_UPPER { Move::NONE } else { best_move };
         if excl == Move::NONE {
+            // A fail-low node has no meaningful best move.
+            let store_move = if flag == FLAG_UPPER { Move::NONE } else { best_move };
             self.tt.store(b.hash, store_move, score_to_tt(best, ply), depth, flag);
+
+            // Correction history: learn from quiet positions where the search result is
+            // consistent with the bound (a fail high above the eval, a fail low below it).
+            if !in_check
+                && !(best_move != Move::NONE && !best_move.is_quiet() && flag != FLAG_UPPER)
+                && best.abs() < MATE_BOUND
+                && !(flag == FLAG_LOWER && best <= static_eval)
+                && !(flag == FLAG_UPPER && best >= static_eval)
+            {
+                self.update_correction(b, raw_eval, best, depth);
+            }
         }
         best
     }
