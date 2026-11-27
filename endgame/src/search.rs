@@ -61,6 +61,8 @@ pub const TUNABLES: &[Tunable] = &[
     Tunable { name: "SeMargin", default: 2, min: 1, max: 8 },
     Tunable { name: "LmrBase", default: 75, min: 0, max: 200 },
     Tunable { name: "LmrDiv", default: 225, min: 100, max: 500 },
+    Tunable { name: "HistPrune", default: 2187, min: 256, max: 8192 },
+    Tunable { name: "HistLmr", default: 7947, min: 2048, max: 32768 },
     Tunable { name: "NmpDiv", default: 206, min: 50, max: 500 },
 ];
 
@@ -83,6 +85,10 @@ pub struct Params {
     /// Late move reductions: base / 100 + ln(depth) * ln(move number) / (div / 100).
     pub lmr_base: i32,
     pub lmr_div: i32,
+    /// History pruning: skip quiet moves whose history is below -hist_prune * depth.
+    pub hist_prune: i32,
+    /// Late move reductions shrink by one ply per hist_lmr of history.
+    pub hist_lmr: i32,
     /// Null-move reduction grows by one ply per nmp_div centipawns the eval is above beta.
     pub nmp_div: i32,
 }
@@ -101,6 +107,8 @@ impl Default for Params {
             se_margin: 0,
             lmr_base: 0,
             lmr_div: 0,
+            hist_prune: 0,
+            hist_lmr: 0,
             nmp_div: 0,
         };
         for t in TUNABLES {
@@ -124,6 +132,8 @@ impl Params {
             "semargin" => &mut self.se_margin,
             "lmrbase" => &mut self.lmr_base,
             "lmrdiv" => &mut self.lmr_div,
+            "histprune" => &mut self.hist_prune,
+            "histlmr" => &mut self.hist_lmr,
             "nmpdiv" => &mut self.nmp_div,
             _ => return None,
         })
@@ -703,22 +713,27 @@ impl Searcher {
             }
             let moved = b.mailbox[m.from()] as usize;
             let quiet = m.is_quiet();
+            let hist = if quiet { self.quiet_history(us, m, moved, ply) } else { 0 };
 
-            // Shallow-depth pruning of quiet moves once we already have a legal move:
-            // futility (the eval is too far below alpha for a quiet move to recover) and
-            // late move pruning (very late quiet moves at low depth rarely matter).
+            // Shallow-depth pruning of quiet moves once we already have a legal move.
             if !is_pv && !in_check && legal > 0 && quiet && best > -MATE_BOUND {
-                if depth <= self.params.fut_depth
-                    && eval + self.params.fut_base + self.params.fut_margin * depth <= alpha
-                {
-                    continue;
-                }
+                // Late move pruning: very late quiet moves at low depth rarely matter.
                 let lmp_limit = if self.opts.improving && !improving {
                     (self.params.lmp_base + depth * depth) / 2
                 } else {
                     self.params.lmp_base + depth * depth
                 };
                 if depth <= 4 && legal >= lmp_limit as usize {
+                    continue;
+                }
+                // Futility: the eval is too far below alpha for a quiet move to recover.
+                if depth <= self.params.fut_depth
+                    && eval + self.params.fut_base + self.params.fut_margin * depth <= alpha
+                {
+                    continue;
+                }
+                // History pruning: quiet moves that keep failing here.
+                if depth <= 4 && hist < -self.params.hist_prune * depth {
                     continue;
                 }
             }
@@ -778,6 +793,10 @@ impl Searcher {
                     if self.opts.improving && !improving {
                         reduction += 1;
                     }
+                    if tt_move.is_capture() {
+                        reduction += 1;
+                    }
+                    reduction -= hist / self.params.hist_lmr.max(1);
                     reduction = reduction.clamp(0, depth - 2);
                 }
                 let mut s = -self.negamax(b, depth - 1 + ext - reduction, -alpha - 1, -alpha, ply + 1, true);
