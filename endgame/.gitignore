@@ -8,9 +8,10 @@ test.*.txt
 test.*.txt.bin
 test.nnue
 
-# experiment networks: only the embedded default network is tracked
+# experiment networks: only the embedded default network (v3) and its 64-unit source (v2) are tracked
 /net/*
 !/net/endgame-v2.nnue
+!/net/endgame-v3.nnue
 net64*.nnue
 net256.nnue
 net_kb*.nnue

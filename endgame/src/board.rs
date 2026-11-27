@@ -99,6 +99,8 @@ pub struct Board {
     pub phase: i32,
     /// NNUE accumulators (both perspectives); only maintained while a network is loaded.
     pub acc: nnue::Accumulators,
+    /// Cache that makes rebuilding an accumulator after a king move cheap (not position state).
+    nnue_cache: nnue::RefreshCache,
     undo: Vec<Undo>,
     /// Hash of every position since the start of the game (current one last).
     keys: Vec<u64>,
@@ -120,6 +122,7 @@ impl Board {
             eg: 0,
             phase: 0,
             acc: [[0; nnue::H]; 2],
+            nnue_cache: nnue::RefreshCache::new(),
             undo: Vec::with_capacity(512),
             keys: Vec::with_capacity(512),
         }
@@ -339,7 +342,10 @@ impl Board {
     /// Rebuild the NNUE accumulators from the current pieces (no-op without a loaded network).
     pub fn refresh_nnue(&mut self) {
         if let Some(net) = nnue::net() {
-            self.acc = net.refresh(self);
+            for p in 0..2 {
+                let ksq = self.king_sq(p);
+                net.refresh_cached(&mut self.nnue_cache, &self.bb, ksq, p, &mut self.acc[p]);
+            }
         }
     }
 
@@ -565,9 +571,8 @@ impl Board {
             self.fullmove += 1;
         }
         if let Some(net) = nnue::net() {
-            let mut acc = self.acc;
-            net.apply(&mut acc, self, &changes[..nch], old_ksq);
-            self.acc = acc;
+            let new_ksq = [self.king_sq(WHITE), self.king_sq(BLACK)];
+            net.apply(&mut self.acc, &mut self.nnue_cache, &self.bb, &changes[..nch], old_ksq, new_ksq);
         }
         self.keys.push(self.hash);
     }
