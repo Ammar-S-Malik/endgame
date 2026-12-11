@@ -30,3 +30,8 @@ round*.txt.bin
 *_vs_*.txt
 spsa.log
 /stockfish
+
+# Lichess bot: lichess-bot checkout, its virtualenv and your local config
+/lichess/lichess-bot/
+/lichess/.venv/
+/lichess/config.yml

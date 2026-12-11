@@ -1,0 +1,126 @@
+# lichess-bot configuration for Endgame.
+#
+# `python lichess/bot.py setup` copies this file to lichess/config.yml (not tracked by git) and
+# fills in the engine path. Edit lichess/config.yml, not this template, to change your settings.
+# The token is NOT stored here: bot.py passes it in through the LICHESS_BOT_TOKEN environment
+# variable. All options: https://github.com/lichess-bot-devs/lichess-bot/wiki/Configure-lichess-bot
+
+token: ""                          # Leave empty: set LICHESS_BOT_TOKEN instead.
+url: "https://lichess.org/"
+
+engine:
+  dir: "__ENGINE_DIR__"            # Filled in by `bot.py setup` (target/release of this repo).
+  name: "__ENGINE_NAME__"
+  debug: false
+  working_dir: ""
+  protocol: "uci"
+  ponder: false                    # Endgame does not support pondering.
+
+  polyglot:
+    enabled: false
+
+  draw_or_resign:
+    resign_enabled: true
+    resign_score: -1000            # Resign after resign_moves moves in a row at or below -10 pawns.
+    resign_for_egtb_minus_two: true
+    resign_moves: 5
+    offer_draw_enabled: true
+    offer_draw_score: 0
+    offer_draw_for_egtb_zero: true
+    offer_draw_moves: 10
+    offer_draw_pieces: 10
+
+  # Online books and tablebases are off, so every move is Endgame's own.
+  online_moves:
+    max_out_of_book_moves: 10
+    max_retries: 2
+    chessdb_book:
+      enabled: false
+    lichess_cloud_analysis:
+      enabled: false
+    lichess_opening_explorer:
+      enabled: false
+    online_egtb:
+      enabled: false
+
+  lichess_bot_tbs:
+    syzygy:
+      enabled: false
+    gaviota:
+      enabled: false
+
+  homemade_options:
+
+  uci_options:                     # Only options Endgame understands (see `uci` output).
+    Hash: 256                      # MB per game. Each game runs its own engine process.
+    UseNNUE: true
+
+  silence_stderr: false
+
+abort_time: 30
+fake_think_time: false
+rate_limiting_delay: 0
+move_overhead: 1000                # ms kept in reserve for network lag. Raise it if the bot flags.
+max_takebacks_accepted: 0
+quit_after_all_games_finish: true  # Ctrl-C finishes running games before quitting.
+
+correspondence:
+  move_time: 60
+  checkin_period: 300
+  disconnect_time: 150
+  ponder: false
+
+challenge:
+  concurrency: 1                   # Games at once. Endgame is single-threaded: one game per core.
+  games_reserved_for_humans: 0
+  sort_by: "best"
+  preference: "none"
+  accept_bot: true
+  only_bot: false
+  max_increment: 20
+  min_increment: 0
+  max_base: 1800
+  min_base: 0
+  max_days: 14
+  min_days: 1
+  variants:                        # Endgame plays standard chess only (no Chess960 castling).
+    - standard
+    - fromPosition
+  time_controls:
+    - bullet
+    - blitz
+    - rapid
+    - classical
+  modes:
+    - casual
+    - rated
+  bullet_requires_increment: false
+  max_simultaneous_games_per_user: 2
+
+greeting:
+  hello: "Hi, I'm {me}, a from-scratch Rust engine with its own NNUE. Good luck!"
+  goodbye: "Good game!"
+  hello_spectators: "Hi! I'm {me}, a from-scratch Rust chess engine."
+  goodbye_spectators: "Thanks for watching!"
+
+pgn_directory: "game_records"      # Relative to lichess/lichess-bot/. Useful for reviewing losses.
+pgn_file_grouping: "game"
+
+matchmaking:
+  allow_matchmaking: false         # true: challenge other bots when idle, to get rated games.
+  allow_during_games: false
+  challenge_variant: "standard"
+  challenge_timeout: 5             # Minutes idle before sending a challenge.
+  challenge_initial_time:
+    - 60
+    - 180
+    - 300
+  challenge_increment:
+    - 1
+    - 2
+    - 3
+  opponent_rating_difference: 300
+  rating_preference: "none"
+  challenge_mode: "rated"
+  challenge_filter: "coarse"       # Stop re-challenging bots that declined.
+  include_challenge_block_list: false

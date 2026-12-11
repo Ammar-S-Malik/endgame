@@ -51,6 +51,39 @@ UCI options: `Hash` (MB), `UseNNUE` (default true; false uses the handcrafted ev
   piece-square tables, tapered king) remains as a fallback.
 - **UCI:** `position`, `go` (depth / nodes / movetime / wtime+btime+inc / infinite), `stop`, time management
 
+## Playing on Lichess
+
+Endgame can play rated games on Lichess as a bot account, through
+[lichess-bot](https://github.com/lichess-bot-devs/lichess-bot), which `lichess/bot.py` installs
+and runs for you. You need git, cargo and Python 3.11 or newer.
+
+1. **Create a new Lichess account for the bot.** Upgrading to a bot account is permanent, and only
+   works on an account that has never played a game, so don't use your personal one.
+2. **Create an API token** while logged in as the bot: <https://lichess.org/account/oauth/token/create>,
+   with the *Play games with the bot API* (`bot:play`) scope.
+3. **Set up, upgrade the account (once), and run:**
+
+   ```sh
+   python lichess/bot.py setup             # build the engine, fetch lichess-bot, write lichess/config.yml
+   export LICHESS_BOT_TOKEN=lip_...        # PowerShell: $env:LICHESS_BOT_TOKEN = "lip_..."
+   python lichess/bot.py upgrade           # one time: make the account a BOT account
+   python lichess/bot.py run               # play; Ctrl-C finishes current games, then quits
+   ```
+
+Once it's running, challenge the bot from your own account (open its profile, then *Challenge to
+a game*). It accepts standard chess from bullet to classical, casual or rated, from humans and
+other bots. To get rated games without challenging it yourself, set
+`matchmaking: allow_matchmaking: true` in `lichess/config.yml`, and the bot will challenge
+other bots when it's idle.
+
+Settings live in `lichess/config.yml`, which git ignores and `setup` doesn't overwrite.
+The template is `lichess/config.template.yml`. Useful options: `move_overhead` (raise it if the
+bot loses on time), `challenge: concurrency` (games at once; one per CPU core), `uci_options:
+Hash`, and `pgn_directory` (game records, saved under `lichess/lichess-bot/game_records/`).
+Opening books and online tablebases are off, so every move is Endgame's own. The token is only
+read from the environment, never written to a file. Run `python lichess/bot.py setup` again to
+rebuild the engine and update lichess-bot.
+
 ## Training your own network
 
 Training has two parts. Data generation is part of the engine's code and has no dependencies.
