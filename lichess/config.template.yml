@@ -107,10 +107,10 @@ pgn_directory: "game_records"      # Relative to lichess/lichess-bot/. Useful fo
 pgn_file_grouping: "game"
 
 matchmaking:
-  allow_matchmaking: false         # true: challenge other bots when idle, to get rated games.
+  allow_matchmaking: true          # Challenge other bots when idle, to get rated games. false: only accept challenges.
   allow_during_games: false
   challenge_variant: "standard"
-  challenge_timeout: 5             # Minutes idle before sending a challenge.
+  challenge_timeout: 15            # Minutes idle before challenging. Lichess allows 100 bot-vs-bot games a day.
   challenge_initial_time:
     - 60
     - 180

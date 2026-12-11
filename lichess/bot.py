@@ -71,6 +71,8 @@ def lichess_bot(extra: list[str]) -> None:
         sh("cargo", "build", "--release", cwd=ROOT)
     # lichess-bot resolves relative paths (PGN folder, logs) from its own directory.
     cmd = [str(venv_python()), "lichess-bot.py", "--config", str(CONFIG), *extra]
+    if sys.platform == "darwin":
+        cmd = ["caffeinate", "-i", *cmd]  # keep the Mac from sleeping while the bot is online
     try:
         sys.exit(subprocess.run(cmd, cwd=LB_DIR).returncode)
     except KeyboardInterrupt:

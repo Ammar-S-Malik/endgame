@@ -70,11 +70,14 @@ and runs for you. You need git, cargo and Python 3.11 or newer.
    python lichess/bot.py run               # play; Ctrl-C finishes current games, then quits
    ```
 
-Once it's running, challenge the bot from your own account (open its profile, then *Challenge to
-a game*). It accepts standard chess from bullet to classical, casual or rated, from humans and
-other bots. To get rated games without challenging it yourself, set
-`matchmaking: allow_matchmaking: true` in `lichess/config.yml`, and the bot will challenge
-other bots when it's idle.
+Once it's running, the bot challenges other bots to rated games (1, 3 or 5 minutes plus a 1-3
+second increment, opponents within 300 rating points) whenever it has been idle for 15 minutes (Lichess caps bots at 100 games a day against
+other bots), so
+its rating builds up on its own; it's provisional for roughly the first 20-30 games. It also
+accepts challenges, standard chess from bullet to classical, from humans and other bots; challenge
+it from your own account with `https://lichess.org/?user=BOTNAME#friend`. Set
+`matchmaking: allow_matchmaking: false` in `lichess/config.yml` to only accept challenges.
+On macOS `run` keeps the Mac awake (via `caffeinate`) while the bot is online.
 
 Settings live in `lichess/config.yml`, which git ignores and `setup` doesn't overwrite.
 The template is `lichess/config.template.yml`. Useful options: `move_overhead` (raise it if the
