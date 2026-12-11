@@ -71,9 +71,9 @@ and runs for you. You need git, cargo and Python 3.11 or newer.
    ```
 
 Once it's running, the bot challenges other bots to rated games (1, 3 or 5 minutes plus a 1-3
-second increment, opponents within 300 rating points) whenever it has been idle for 15 minutes (Lichess caps bots at 100 games a day against
-other bots), so
-its rating builds up on its own; it's provisional for roughly the first 20-30 games. It also
+second increment, opponents within 300 rating points) whenever it has been idle for 15 minutes
+(Lichess caps bots at 100 games a day against other bots), so its rating builds up on its own;
+it's provisional for roughly the first 20-30 games. It also
 accepts challenges, standard chess from bullet to classical, from humans and other bots; challenge
 it from your own account with `https://lichess.org/?user=BOTNAME#friend`. Set
 `matchmaking: allow_matchmaking: false` in `lichess/config.yml` to only accept challenges.
