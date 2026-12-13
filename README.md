@@ -8,8 +8,8 @@ separate tool (`trainer/`, PyTorch on a GPU); the engine does not depend on it.
 
 Works with any UCI-compatible GUI (Arena, Cute Chess, Banksia, Lichess-bot, ...).
 
-It also runs in the browser: the same engine compiled to WebAssembly, running on your device with
-nothing to install (see [Browser demo](#browser-demo)).
+**[Play it in your browser](https://ammar-s-malik.github.io/endgame/)**: the same engine compiled to
+WebAssembly, running on your device with nothing to install.
 
 ## Browser demo
 
@@ -23,9 +23,8 @@ sh web/build.sh                       # or web/build.ps1 on Windows
 python3 -m http.server 8000 --directory web/www   # open http://localhost:8000
 ```
 
-The demo is hosted on Cloudflare Workers as a static site, connected to this repository: every
-push to `main` rebuilds it with `sh web/cloudflare-build.sh` (which installs Rust if needed), and
-`npx wrangler deploy` publishes `web/www` as set in `wrangler.jsonc`.
+`.github/workflows/pages.yml` builds it and publishes `web/www` to GitHub Pages on every push to
+`main` that touches the engine or the page.
 
 ## Build and run
 

@@ -1,0 +1,52 @@
+# Builds the engine to WebAssembly and publishes the playable demo (web/www) to
+# GitHub Pages. One-time setup: repository Settings > Pages > Source: "GitHub Actions".
+name: Deploy web demo
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "net/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "web/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust with the WebAssembly target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Build the engine to WebAssembly
+        run: sh web/build.sh
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/www
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
