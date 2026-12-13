@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<!-- Source of web/www/og-image.png, the 1200x630 link-preview image. Render with:
+     msedge --headless --hide-scrollbars --window-size=1200,630 --screenshot=<out.png> <this file> -->
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;600&family=JetBrains+Mono:wght@700&display=swap">
+<style>
+  html, body { margin: 0; width: 1200px; height: 630px; overflow: hidden; }
+  body {
+    position: relative;
+    background: #090b10;
+    color: #eef0f4;
+    font-family: Inter, "Segoe UI", sans-serif;
+  }
+  .glow { position: absolute; border-radius: 50%; filter: blur(90px); }
+  .g1 { width: 620px; height: 620px; left: -260px; top: -300px; background: #c7832a; opacity: 0.35; }
+  .g2 { width: 640px; height: 640px; right: -220px; bottom: -340px; background: #1f7d86; opacity: 0.4; }
+  .grid {
+    position: absolute; inset: 0;
+    background-image:
+      linear-gradient(45deg, rgba(255,255,255,.03) 25%, transparent 25%, transparent 75%, rgba(255,255,255,.03) 75%),
+      linear-gradient(45deg, rgba(255,255,255,.03) 25%, transparent 25%, transparent 75%, rgba(255,255,255,.03) 75%);
+    background-size: 60px 60px;
+    background-position: 0 0, 30px 30px;
+  }
+  .left { position: absolute; left: 72px; top: 92px; width: 540px; }
+  .logo {
+    width: 76px; height: 76px; border-radius: 20px;
+    display: grid; place-items: center;
+    font: 52px/1 "Segoe UI Symbol", serif;
+    color: #1a1206;
+    background: linear-gradient(140deg, #ffd88a, #f5b942 45%, #e0912f);
+    box-shadow: 0 12px 34px rgba(245,185,66,.35);
+  }
+  .eyebrow {
+    margin-top: 34px;
+    font: 700 20px "JetBrains Mono", monospace;
+    letter-spacing: 3px; text-transform: uppercase;
+    color: #f5b942;
+  }
+  h1 {
+    margin: 10px 0 0;
+    font: 700 112px/1 "Space Grotesk", sans-serif;
+    letter-spacing: -4px;
+    background: linear-gradient(90deg, #fff 0%, #ffe2a6 55%, #f5b942 100%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .tag { margin-top: 18px; font-size: 27px; line-height: 1.4; color: #b7c0ce; }
+  .cta {
+    display: inline-block; margin-top: 34px;
+    padding: 14px 26px; border-radius: 14px;
+    font: 700 24px "Space Grotesk", sans-serif;
+    color: #1a1206;
+    background: linear-gradient(140deg, #ffd88a, #f5b942 50%, #e0912f);
+  }
+  .board-wrap {
+    position: absolute; right: 72px; top: 75px;
+    width: 480px; height: 480px;
+    border-radius: 12px; overflow: hidden;
+    box-shadow: 0 0 0 8px rgba(255,255,255,.04), 0 30px 70px rgba(0,0,0,.6), 0 0 90px rgba(245,185,66,.12);
+    transform: rotate(-3deg);
+  }
+  .board { display: grid; grid-template-columns: repeat(8, 60px); grid-template-rows: repeat(8, 60px); }
+  .sq { display: grid; place-items: center; position: relative; }
+  .l { background: #dfe4ec; } .d { background: #7189a6; }
+  .hl::before { content: ""; position: absolute; inset: 0; background: rgba(245,185,66,.5); }
+  .pc {
+    position: relative;
+    font: 48px/1 "Segoe UI Symbol", serif;
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+    filter: drop-shadow(0 2px 2px rgba(0,0,0,.35));
+  }
+  .w { background-image: linear-gradient(170deg, #fff 30%, #d8dce4 75%, #b9bfca); -webkit-text-stroke: 1.2px #171a21; }
+  .b { background-image: linear-gradient(170deg, #4a5160, #23272f 45%, #0c0d10); -webkit-text-stroke: .7px #000; }
+  svg.arrow { position: absolute; inset: 0; }
+</style>
+</head>
+<body>
+  <div class="glow g1"></div>
+  <div class="glow g2"></div>
+  <div class="grid"></div>
+
+  <div class="left">
+    <div class="logo">♞&#xFE0E;</div>
+    <div class="eyebrow">Rust · NNUE · WebAssembly</div>
+    <h1>Endgame</h1>
+    <div class="tag">A chess engine written from scratch, with its own self-trained neural network.</div>
+    <div class="cta">Play it in your browser →</div>
+  </div>
+
+  <div class="board-wrap">
+    <div class="board" id="board"></div>
+    <svg class="arrow" viewBox="0 0 8 8">
+      <defs><marker id="h" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="3.2" markerHeight="3.2" orient="auto"><path d="M0 0L10 5L0 10z" fill="rgba(245,185,66,.92)"/></marker></defs>
+      <line x1="5.5" y1="5.5" x2="6.38" y2="3.74" stroke="rgba(245,185,66,.92)" stroke-width=".17" stroke-linecap="round" marker-end="url(#h)"/>
+    </svg>
+  </div>
+
+<script>
+  // Italian Game middlegame, White to move; the arrow suggests Ng5.
+  const fen = 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2PP1N2/PP3PPP/RNBQ1RK1';
+  const glyph = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
+  const board = document.getElementById('board');
+  fen.split('/').forEach((row, r) => {
+    let f = 0;
+    for (const ch of row) {
+      if (/\d/.test(ch)) {
+        for (let i = 0; i < +ch; i++) add(r, f++, null);
+      } else {
+        add(r, f++, ch);
+      }
+    }
+  });
+  function add(r, f, ch) {
+    const sq = document.createElement('div');
+    sq.className = 'sq ' + ((r + f) % 2 ? 'd' : 'l');
+    if ((r === 5 && f === 5) || (r === 3 && f === 6)) sq.classList.add('hl');
+    if (ch) {
+      const p = document.createElement('span');
+      p.className = 'pc ' + (ch === ch.toUpperCase() ? 'w' : 'b');
+      p.textContent = glyph[ch.toLowerCase()] + '︎';
+      sq.appendChild(p);
+    }
+    board.appendChild(sq);
+  }
+</script>
+</body>
+</html>
