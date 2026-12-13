@@ -30,3 +30,7 @@ round*.txt.bin
 *_vs_*.txt
 spsa.log
 /stockfish
+
+# browser demo build output (the Pages workflow builds the .wasm)
+/web/target
+/web/www/endgame.wasm

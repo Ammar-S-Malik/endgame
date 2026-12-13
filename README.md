@@ -8,6 +8,24 @@ separate tool (`trainer/`, PyTorch on a GPU); the engine does not depend on it.
 
 Works with any UCI-compatible GUI (Arena, Cute Chess, Banksia, Lichess-bot, ...).
 
+**[Play it in your browser](https://ammar-s-malik.github.io/endgame/)**: the same engine compiled to
+WebAssembly, running on your device with nothing to install.
+
+## Browser demo
+
+`web/` compiles the engine to WebAssembly (`wasm32-unknown-unknown`, SIMD, no bindings generator)
+and wraps it in a static page: play either color or watch it play itself, with its live analysis
+(depth, evaluation, expected line). The search runs in a Web Worker.
+
+```sh
+rustup target add wasm32-unknown-unknown
+sh web/build.sh                       # or web/build.ps1 on Windows
+python3 -m http.server 8000 --directory web/www   # open http://localhost:8000
+```
+
+`.github/workflows/pages.yml` builds and publishes it to GitHub Pages on every push to `main`
+that touches the engine or the page.
+
 ## Build and run
 
 ```sh

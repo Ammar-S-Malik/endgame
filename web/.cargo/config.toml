@@ -1,0 +1,8 @@
+# Target-specific flags replace the parent folder's `target-cpu=native` for the browser build.
+# simd128 lets the compiler vectorise the NNUE loops (supported by all current browsers);
+# the larger stack leaves room for deep searches.
+[build]
+target = "wasm32-unknown-unknown"
+
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128", "-C", "link-arg=-zstack-size=8388608"]

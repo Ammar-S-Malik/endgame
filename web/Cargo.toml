@@ -1,0 +1,20 @@
+[package]
+name = "endgame-web"
+version = "0.1.0"
+edition = "2021"
+description = "Endgame compiled to WebAssembly for the in-browser demo"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+endgame = { path = ".." }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false

@@ -12,7 +12,7 @@ use crate::tt::{TranspositionTable, FLAG_EXACT, FLAG_LOWER, FLAG_UPPER};
 use crate::types::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use crate::platform::Clock;
 
 pub const INF: i32 = 32_000;
 pub const MATE: i32 = 31_000;
@@ -202,7 +202,7 @@ pub struct Searcher {
     /// `lmr[depth][move_number]`: how many plies to shave off late quiet moves.
     lmr: [[i32; 64]; 64],
     nodes: u64,
-    start: Instant,
+    start: Clock,
     hard_ms: u64,
     hard_nodes: u64,
     aborted: bool,
@@ -379,7 +379,7 @@ impl Searcher {
             tt: TranspositionTable::new(16),
             lmr: build_lmr(params.lmr_base, params.lmr_div),
             nodes: 0,
-            start: Instant::now(),
+            start: Clock::now(),
             hard_ms: u64::MAX,
             hard_nodes: u64::MAX,
             aborted: false,
@@ -404,7 +404,7 @@ impl Searcher {
 
     pub fn search(&mut self, b: &mut Board, limits: &Limits, report: bool) -> SearchResult {
         self.nodes = 0;
-        self.start = Instant::now();
+        self.start = Clock::now();
         self.hard_ms = limits.hard_ms;
         self.hard_nodes = limits.hard_nodes;
         self.aborted = false;
@@ -479,11 +479,11 @@ impl Searcher {
             result.depth = depth;
             result.nodes = self.nodes;
 
-            let elapsed = self.start.elapsed().as_millis() as u64;
+            let elapsed = self.start.elapsed_ms();
             if report {
                 let pv: Vec<String> =
                     self.pv[0][..self.pv_len[0]].iter().map(|m| m.to_uci()).collect();
-                println!(
+                crate::platform::emit(&format!(
                     "info depth {} score {} nodes {} nps {} time {} pv {}",
                     depth,
                     score_str(score),
@@ -491,7 +491,7 @@ impl Searcher {
                     self.nodes * 1000 / elapsed.max(1),
                     elapsed,
                     pv.join(" ")
-                );
+                ));
             }
             if limits.soft_ms != u64::MAX {
                 // Spend less time when the best move is stable and took most of the effort,
@@ -528,7 +528,7 @@ impl Searcher {
         if self.iter_depth > 1 && (self.nodes & 2047) == 0 {
             if self.stop.load(Ordering::Relaxed)
                 || self.nodes >= self.hard_nodes
-                || self.start.elapsed().as_millis() as u64 >= self.hard_ms
+                || self.start.elapsed_ms() >= self.hard_ms
             {
                 self.aborted = true;
                 return true;

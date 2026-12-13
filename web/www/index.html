@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Endgame: a chess engine written from scratch in Rust</title>
+  <meta name="description" content="Play Endgame, a chess engine written from scratch in Rust with its own self-trained neural network, running in your browser through WebAssembly.">
+  <meta name="theme-color" content="#0a0c11">
+  <meta property="og:title" content="Play Endgame, a from-scratch Rust chess engine">
+  <meta property="og:description" content="Alpha-beta search and a self-trained NNUE network, compiled to WebAssembly. No install: play it in your browser.">
+  <meta property="og:type" content="website">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>♞</text></svg>">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="backdrop" aria-hidden="true">
+    <div class="blob b1"></div>
+    <div class="blob b2"></div>
+    <div class="blob b3"></div>
+    <div class="grid"></div>
+  </div>
+
+  <header class="top reveal">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">♞&#xFE0E;</span>
+      <div>
+        <h1>Endgame</h1>
+        <p class="tagline">A chess engine written from scratch in Rust, running in your browser</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button class="icon-btn" id="sound" title="Sound on" aria-label="Toggle sound">
+        <svg class="on" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/></svg>
+        <svg class="off" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M16.5 12A4.5 4.5 0 0 0 14 8v2.2l2.45 2.45c.03-.2.05-.42.05-.65zM19 12c0 .94-.2 1.82-.54 2.64l1.51 1.51A8.8 8.8 0 0 0 21 12a9 9 0 0 0-7-8.8v2.1A7 7 0 0 1 19 12zM4.27 3 3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06a9 9 0 0 0 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4 9.91 6.09 12 8.18V4z"/></svg>
+      </button>
+      <a class="gh" href="https://github.com/Ammar-S-Malik/endgame" target="_blank" rel="noopener">
+        <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+        Source on GitHub
+      </a>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="play reveal" style="--d: 1">
+      <div class="board-row">
+        <div class="evalbar" id="evalbar" title="Engine evaluation">
+          <div class="evalfill" id="evalfill"></div>
+          <span class="evaltext" id="evaltext">0.0</span>
+        </div>
+        <div class="board-wrap" id="boardwrap">
+          <div class="board" id="board" aria-label="Chess board"></div>
+          <svg class="arrows" id="arrows" viewBox="0 0 8 8" aria-hidden="true">
+            <defs>
+              <marker id="head" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="3.2" markerHeight="3.2" orient="auto-start-reverse">
+                <path d="M0 0 L10 5 L0 10 z" fill="var(--arrow)"/>
+              </marker>
+            </defs>
+            <line id="bestarrow" x1="0" y1="0" x2="0" y2="0" marker-end="url(#head)"/>
+          </svg>
+          <div class="promo hidden" id="promo"></div>
+          <div class="result hidden" id="result">
+            <div class="result-card">
+              <div class="result-icon" id="resulticon">♚&#xFE0E;</div>
+              <h2 id="resulttitle">Checkmate</h2>
+              <p id="resulttext">White wins</p>
+              <div class="result-actions">
+                <button class="primary" id="again">Play again</button>
+                <button id="review">View board</button>
+              </div>
+            </div>
+          </div>
+          <div class="overlay" id="overlay"><div class="spinner"></div><p>Loading the engine…</p></div>
+        </div>
+      </div>
+      <p class="status" id="status"><span class="dot" id="statusdot"></span><span id="statustext">Loading…</span></p>
+    </section>
+
+    <aside class="panel">
+      <div class="card controls reveal" style="--d: 2">
+        <div class="seg" id="mode" role="radiogroup" aria-label="Mode">
+          <button role="radio" data-value="w" aria-checked="true"><span class="chip w"></span>Play White</button>
+          <button role="radio" data-value="b" aria-checked="false"><span class="chip b"></span>Play Black</button>
+          <button role="radio" data-value="self" aria-checked="false"><span class="chip both"></span>Watch</button>
+        </div>
+        <label class="field">Strength
+          <select id="level">
+            <option value="casual">Casual: searches 2 moves deep</option>
+            <option value="club">Club: 6 moves deep</option>
+            <option value="strong" selected>Strong: 1 second per move</option>
+            <option value="full">Full strength: 3 seconds per move</option>
+          </select>
+        </label>
+        <div class="buttons">
+          <button id="newgame" class="primary">New game</button>
+          <button id="undo">Take back</button>
+          <button id="flip">Flip board</button>
+          <button id="pgn">Copy PGN</button>
+        </div>
+      </div>
+
+      <div class="card thinking reveal" id="thinking" style="--d: 3">
+        <div class="card-title">
+          <span>Engine analysis</span>
+          <span class="live" id="live"><span class="pulse"></span>thinking</span>
+        </div>
+        <div class="stats">
+          <div><span class="k">Depth</span><span class="v" id="depth">–</span></div>
+          <div><span class="k">Eval</span><span class="v" id="score">–</span></div>
+          <div><span class="k">Speed</span><span class="v" id="nps">–</span></div>
+        </div>
+        <div class="pv" id="pv">The engine's expected line appears here while it thinks.</div>
+        <div class="graph-wrap">
+          <svg class="graph" id="graph" viewBox="0 0 300 80" preserveAspectRatio="none" aria-label="Evaluation over the game">
+            <defs>
+              <linearGradient id="gw" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0" stop-color="var(--accent)" stop-opacity="0.55"/>
+                <stop offset="1" stop-color="var(--accent)" stop-opacity="0.04"/>
+              </linearGradient>
+              <linearGradient id="gb" x1="0" y1="1" x2="0" y2="0">
+                <stop offset="0" stop-color="var(--accent2)" stop-opacity="0.5"/>
+                <stop offset="1" stop-color="var(--accent2)" stop-opacity="0.04"/>
+              </linearGradient>
+              <clipPath id="above"><rect x="0" y="0" width="300" height="40"/></clipPath>
+              <clipPath id="below"><rect x="0" y="40" width="300" height="40"/></clipPath>
+            </defs>
+            <line x1="0" y1="40" x2="300" y2="40" class="mid"/>
+            <path id="garea-w" clip-path="url(#above)" fill="url(#gw)"/>
+            <path id="garea-b" clip-path="url(#below)" fill="url(#gb)"/>
+            <path id="gline" class="gline"/>
+            <circle id="gdot" r="3" class="gdot"/>
+          </svg>
+          <div class="graph-labels"><span>White better</span><span>Black better</span></div>
+        </div>
+      </div>
+
+      <div class="card moves-card reveal" style="--d: 4">
+        <div class="card-title"><span>Moves</span><span id="movecount"></span></div>
+        <ol class="moves" id="moves"></ol>
+      </div>
+    </aside>
+  </main>
+
+  <section class="about">
+    <h2 class="reveal-on-scroll">What's under the hood</h2>
+    <div class="facts">
+      <div class="fact reveal-on-scroll"><b data-count="42" data-suffix="%">42%</b><span>score against Stockfish capped at 2700 Elo, over 1,000 games at 40&nbsp;ms per move</span></div>
+      <div class="fact reveal-on-scroll"><b data-count="0" data-from="100">0</b><span>dependencies: board, move generation, search and neural network are all written from scratch</span></div>
+      <div class="fact reveal-on-scroll"><b>NNUE</b><span>neural evaluation (768×8 king buckets → 256 → 1) trained on the engine's own self-play games</span></div>
+      <div class="fact reveal-on-scroll"><b>SPRT</b><span>every search change was accepted only after a statistical match test against the previous version</span></div>
+    </div>
+    <div class="cols">
+      <div class="reveal-on-scroll">
+        <h3><span class="num">01</span>Search</h3>
+        <p>Iterative deepening alpha-beta with principal variation search, aspiration windows, a transposition table, null-move pruning, late move reductions, futility pruning, singular extensions and quiescence search. Move ordering uses static exchange evaluation, killer moves, counter moves and history tables. The search constants were tuned with SPSA.</p>
+      </div>
+      <div class="reveal-on-scroll">
+        <h3><span class="num">02</span>Evaluation</h3>
+        <p>An efficiently updatable neural network (NNUE) with integer inference, updated incrementally as moves are made and unmade. It was trained in PyTorch on positions from the engine's own games, with each round's data played by the previous network.</p>
+      </div>
+      <div class="reveal-on-scroll">
+        <h3><span class="num">03</span>In your browser</h3>
+        <p>The same Rust code is compiled to WebAssembly with SIMD and runs in a Web Worker on your device. No server is involved. It runs slower here than as a native program, so this is not quite its full strength.</p>
+      </div>
+    </div>
+  </section>
+
+  <footer>Built by Ammar Malik · <a href="https://github.com/Ammar-S-Malik/endgame" target="_blank" rel="noopener">github.com/Ammar-S-Malik/endgame</a></footer>
+
+  <canvas class="confetti" id="confetti" aria-hidden="true"></canvas>
+
+  <script src="engine.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
