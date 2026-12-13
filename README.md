@@ -23,9 +23,9 @@ sh web/build.sh                       # or web/build.ps1 on Windows
 python3 -m http.server 8000 --directory web/www   # open http://localhost:8000
 ```
 
-The demo is hosted on Cloudflare Pages, connected to this repository: every push to `main`
-rebuilds it with `sh web/cloudflare-build.sh` (which installs Rust if needed) and publishes
-`web/www`.
+The demo is hosted on Cloudflare Workers as a static site, connected to this repository: every
+push to `main` rebuilds it with `sh web/cloudflare-build.sh` (which installs Rust if needed), and
+`npx wrangler deploy` publishes `web/www` as set in `wrangler.jsonc`.
 
 ## Build and run
 
